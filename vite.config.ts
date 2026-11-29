@@ -5,7 +5,12 @@ import { queryIndexSnapshot, queryKline } from './server/kline.mjs'
 import { getIndustryCycle } from './server/industry-cycle.mjs'
 import { getStockValuation } from './server/stock-valuation.mjs'
 import { queryIndexHistory } from './server/index-history.mjs'
-import { queryCapitalFlow, queryStockCapitalFlow, searchStocks } from './server/capital-flow.mjs'
+import {
+  queryCapitalFlow,
+  queryStockCapitalFlow,
+  queryCapitalDirection,
+  searchStocks,
+} from './server/capital-flow.mjs'
 
 /**
  * 开发环境复用生产环境的接口逻辑，避免维护两份实现。
@@ -132,6 +137,17 @@ const klineApiPlugin = (): Plugin => ({
           .catch((error: unknown) =>
             sendJson(500, {
               error: `个股资金流向异常：${error instanceof Error ? error.message : String(error)}`,
+            }),
+          )
+        return
+      }
+
+      if (url.pathname.startsWith('/api/capital-direction')) {
+        queryCapitalDirection(url.searchParams.get('codes') ?? '')
+          .then((payload) => sendJson(200, payload))
+          .catch((error: unknown) =>
+            sendJson(500, {
+              error: `资金方向估算异常：${error instanceof Error ? error.message : String(error)}`,
             }),
           )
         return

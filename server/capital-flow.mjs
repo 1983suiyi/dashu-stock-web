@@ -436,10 +436,18 @@ export const searchStocks = async (keyword) => {
     2,
   )
   const data = json?.QuotationCodeTable?.Data ?? []
-  const stocks = data
+  const stocks = filterStockSuggestions(data)
+  const value = { stocks }
+  if (stockSearchCache.size > 200) stockSearchCache.clear()
+  stockSearchCache.set(input, { at: Date.now(), value })
+  return value
+}
+
+export const filterStockSuggestions = (data) =>
+  data
     .filter(
       (item) =>
-        ['AStock', 'Fund'].includes(item?.Classify) &&
+        ['AStock', 'Fund', '23'].includes(item?.Classify) &&
         /^\d{6}$/.test(String(item?.Code ?? '')) &&
         typeof item?.Name === 'string' &&
         /^[01]\.\d{6}$/.test(String(item?.QuoteID ?? '')),
@@ -451,11 +459,6 @@ export const searchStocks = async (keyword) => {
     }))
     .filter((item, index, all) => all.findIndex((candidate) => candidate.code === item.code) === index)
     .slice(0, 10)
-  const value = { stocks }
-  if (stockSearchCache.size > 200) stockSearchCache.clear()
-  stockSearchCache.set(input, { at: Date.now(), value })
-  return value
-}
 
 /**
  * 个股实时资金流：一次批量查询多只股票（东方财富 push2，与大盘资金流同源）。
@@ -530,5 +533,120 @@ export const queryStockCapitalFlow = async (codes) => {
   const value = { stocks }
   if (stockCache.size > 200) stockCache.clear()
   stockCache.set(secids, { at: Date.now(), value })
+  return value
+}
+
+/** 资金方向估算的滑动窗口（分钟） */
+const DIRECTION_WINDOW = 15
+/** 方向判定阈值：|归一强度| 大于该值才判为流入/流出，否则视为中性 */
+const DIRECTION_THRESHOLD = 0.05
+/** 资金方向估算缓存 */
+const directionCache = new Map()
+
+/** 拉取单只标的今日 1 分钟分时，解析为 { c, h, l, a } 序列（收盘/最高/最低/成交额）。 */
+const fetchMinuteBars = async (secid) => {
+  const url =
+    'https://push2his.eastmoney.com/api/qt/stock/trends2/get' +
+    `?secid=${secid}` +
+    '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13' +
+    '&fields2=f51,f52,f53,f54,f55,f56,f57,f58' +
+    '&iscr=0&ndays=1'
+  const json = await fetchJson(url, 4)
+  const trends = json?.data?.trends ?? []
+  const bars = []
+  for (const line of trends) {
+    const p = line.split(',')
+    const c = Number(p[2])
+    const h = Number(p[3])
+    const l = Number(p[4])
+    const a = Number(p[6])
+    if (![c, h, l, a].every(Number.isFinite)) continue
+    bars.push({ c, h, l, a })
+  }
+  return bars
+}
+
+/** CLV：收盘价在当根 K 线高低区间中的位置，[-1,1]。 */
+export const clvOf = (bar) => {
+  const range = bar.h - bar.l
+  return range > 0 ? (bar.c - bar.l - (bar.h - bar.c)) / range : 0
+}
+
+/** 窗口内 CLV 加权成交额归一值：Σ CLV×成交额 / Σ 成交额，落于 [-1,1]。 */
+export const windowPressure = (bars) => {
+  let num = 0
+  let den = 0
+  for (const b of bars) {
+    num += clvOf(b) * b.a
+    den += b.a
+  }
+  return den > 0 ? { norm: num / den, amount: den } : { norm: null, amount: 0 }
+}
+
+export const classifyCapitalDirection = (norm) =>
+  norm === null
+    ? 'unknown'
+    : norm > DIRECTION_THRESHOLD
+      ? 'inflow'
+      : norm < -DIRECTION_THRESHOLD
+        ? 'outflow'
+        : 'flat'
+
+/**
+ * 资金方向估算（实验性代理指标，非真实资金流）。
+ *
+ * 方法：用公开的 1 分钟分时数据，对每根 K 线计算 CLV（收盘在高低区间中的位置），
+ * 以成交额加权后在全天窗口上归一，得到 [-1,1] 的「买卖压力」估计；>0 偏流入，<0 偏流出。
+ * 同时给出最近 15 分钟窗口的动能，用于观察方向是否在延续。
+ *
+ * 说明：该指标来自聚合分时数据，不含逐笔 Level-2，无法识别拆单/暗盘资金，
+ * 也不能预测涨跌；仅供内部观察「资金方向」的近似刻画。
+ *
+ * 返回：{ items: [{ code, direction, norm, recentNorm, amount, bars }] }
+ * 数据缺失时对应字段返回 null，direction 为 'unknown'。
+ */
+export const queryCapitalDirection = async (codes) => {
+  const uniq = [
+    ...new Set(
+      String(codes ?? '')
+        .split(',')
+        .map((c) => c.trim().replace(/\D/g, ''))
+        .filter((c) => c.length === 6),
+    ),
+  ].slice(0, MAX_STOCK_QUERY)
+  if (uniq.length === 0) return { items: [] }
+
+  const key = uniq.join(',')
+  const hit = directionCache.get(key)
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.value
+
+  const items = await Promise.all(
+    uniq.map(async (code) => {
+      let bars = []
+      try {
+        bars = await fetchMinuteBars(codeToSecid(code))
+      } catch {
+        bars = []
+      }
+      if (bars.length < 10) {
+        return {
+          code,
+          direction: 'unknown',
+          norm: null,
+          recentNorm: null,
+          amount: null,
+          bars: bars.length,
+        }
+      }
+      const { norm, amount } = windowPressure(bars)
+      const { norm: recentNorm } = windowPressure(bars.slice(-DIRECTION_WINDOW))
+      const direction = classifyCapitalDirection(norm)
+      return { code, direction, norm, recentNorm, amount, bars: bars.length }
+    }),
+  )
+
+  const value = { items }
+  if (directionCache.size > 200) directionCache.clear()
+  directionCache.set(key, { at: Date.now(), value })
   return value
 }

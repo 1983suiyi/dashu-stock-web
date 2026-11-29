@@ -302,6 +302,19 @@ th {
   background: rgba(59, 102, 255, 0.14);
 }
 
+.tag-experimental {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 10px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  vertical-align: middle;
+  color: #f5c451;
+  background: rgba(245, 196, 81, 0.16);
+}
+
 .hero-text {
   max-width: 66ch;
   margin: 16px 0 20px;
@@ -448,6 +461,15 @@ th {
 
 .table-wrap table {
   min-width: 900px;
+}
+
+.stock-capital-flow-table {
+  min-width: 1320px;
+}
+
+.stock-capital-flow-table th,
+.stock-capital-flow-table td {
+  white-space: nowrap;
 }
 
 .status.ok {

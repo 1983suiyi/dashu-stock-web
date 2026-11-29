@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { defaultConfig, defaultMarketSnapshot, demoStocks } from './data/stocks'
 import { downloadCsv, toCsv } from './lib/csv'
+import {
+  mergeWatchGroups,
+  parseWatchGroupsCsv,
+  serializeWatchGroupsCsv,
+} from './lib/watch-groups-csv'
 import { fetchStockByCode } from './lib/eastmoney'
 import { normalizeIndustry } from './lib/industry'
 import {
@@ -713,6 +718,29 @@ type StockCapitalFlowPayload = {
   stocks: StockCapitalFlowItem[]
 }
 
+/** 资金方向估算方向枚举 */
+type CapitalDirectionKind = 'inflow' | 'outflow' | 'flat' | 'unknown'
+
+type CapitalDirectionItem = {
+  code: string
+  direction: CapitalDirectionKind
+  norm: number | null
+  recentNorm: number | null
+  amount: number | null
+  bars: number
+}
+
+type CapitalDirectionPayload = {
+  items: CapitalDirectionItem[]
+}
+
+const directionLabel: Record<CapitalDirectionKind, string> = {
+  inflow: '偏流入',
+  outflow: '偏流出',
+  flat: '中性',
+  unknown: '—',
+}
+
 type StockSearchCandidate = {
   code: string
   name: string
@@ -935,8 +963,16 @@ function App() {
   const [watchlistInput, setWatchlistInput] = useState('')
   const [stockSearchMatches, setStockSearchMatches] = useState<StockSearchCandidate[]>([])
   const [stockSearchLoading, setStockSearchLoading] = useState(false)
+  const [stockNameOverrides, setStockNameOverrides] = useState<Record<string, string>>({})
+  const [watchGroupCsvNotice, setWatchGroupCsvNotice] = useState<{
+    kind: 'success' | 'error'
+    text: string
+  } | null>(null)
   const [stockFlow, setStockFlow] = useState<StockCapitalFlowPayload | null>(null)
   const [stockFlowUpdatedAt, setStockFlowUpdatedAt] = useState<Date | null>(null)
+  // 资金方向估算（实验性代理指标）：与个股资金流同一分组、同一刷新节奏
+  const [capitalDirection, setCapitalDirection] = useState<CapitalDirectionPayload | null>(null)
+  const [capitalDirectionUpdatedAt, setCapitalDirectionUpdatedAt] = useState<Date | null>(null)
   const activeGroup = watchGroups.find((g) => g.id === activeGroupId) ?? watchGroups[0] ?? null
   const namedGroupCount = watchGroups.filter((group) => group.id !== UNASSIGNED_GROUP_ID).length
   const unassignedGroup = watchGroups.find((group) => group.id === UNASSIGNED_GROUP_ID) ?? null
@@ -1816,14 +1852,16 @@ function App() {
   // 个股资金流：仅「实时行情」页且当前分组非空时查询，每 30 秒刷新一次，标签页隐藏时暂停。
   useEffect(() => {
     if (activeView !== 'realtime' || !activeCodesKey) return
+    let cancelled = false
     let inFlight = false
     const refresh = async () => {
-      if (document.visibilityState !== 'visible' || inFlight) return
+      if (cancelled || document.visibilityState !== 'visible' || inFlight) return
       inFlight = true
       try {
         const response = await fetch(`/api/stock-capital-flow?codes=${activeCodesKey}`)
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const payload = (await response.json()) as StockCapitalFlowPayload
+        if (cancelled) return
         setStockFlow(payload)
         setStockFlowUpdatedAt(new Date())
       } catch {
@@ -1834,11 +1872,46 @@ function App() {
     }
     void refresh()
     const timer = window.setInterval(refresh, STOCK_FLOW_REFRESH_MS)
-    return () => window.clearInterval(timer)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
   }, [activeView, activeCodesKey])
 
-  const addWatchStockCode = (code: string) => {
+  // 资金方向估算：与个股资金流同分组、同刷新节奏；标签页隐藏时暂停。
+  useEffect(() => {
+    if (activeView !== 'realtime' || !activeCodesKey) return
+    let cancelled = false
+    let inFlight = false
+    const refresh = async () => {
+      if (cancelled || document.visibilityState !== 'visible' || inFlight) return
+      inFlight = true
+      try {
+        const response = await fetch(`/api/capital-direction?codes=${activeCodesKey}`)
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const payload = (await response.json()) as CapitalDirectionPayload
+        if (cancelled) return
+        setCapitalDirection(payload)
+        setCapitalDirectionUpdatedAt(new Date())
+      } catch {
+        // 静默失败，不阻塞页面
+      } finally {
+        inFlight = false
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(refresh, STOCK_FLOW_REFRESH_MS)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [activeView, activeCodesKey])
+
+  const addWatchStockCode = (code: string, name?: string) => {
     if (!activeGroup) return
+    if (name) {
+      setStockNameOverrides((prev) => ({ ...prev, [code]: name }))
+    }
     if (activeGroup.codes.includes(code)) {
       setWatchlistInput('')
       setStockSearchMatches([])
@@ -1882,7 +1955,7 @@ function App() {
       if (matches.length === 0) {
         setWarning(`没有找到「${query}」对应的 A 股或场内基金，请检查名称或代码。`)
       } else if (matches.length === 1) {
-        addWatchStockCode(matches[0].code)
+        addWatchStockCode(matches[0].code, matches[0].name)
       } else {
         setStockSearchMatches(matches)
       }
@@ -1934,6 +2007,62 @@ function App() {
       return next
     })
     setActiveGroupId(target.id)
+  }
+
+  const handleExportWatchGroups = () => {
+    downloadCsv(
+      `自选分组_${todayText()}.csv`,
+      serializeWatchGroupsCsv(
+        watchGroups,
+        (code) =>
+          stockFlow?.stocks.find((stock) => stock.code === code)?.name ??
+          stockNameOverrides[code] ??
+          '',
+      ),
+    )
+    setWatchGroupCsvNotice({
+      kind: 'success',
+      text: `已导出 ${watchGroups.length} 个分组、${watchGroups.reduce((sum, group) => sum + group.codes.length, 0)} 个标的。`,
+    })
+  }
+
+  const handleImportWatchGroups = async (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const input = event.currentTarget
+    const file = input.files?.[0]
+    if (!file) return
+
+    try {
+      const parsed = parseWatchGroupsCsv(await file.text())
+      const result = mergeWatchGroups(watchGroups, parsed.groups, {
+        unassignedGroupId: UNASSIGNED_GROUP_ID,
+        unassignedGroupName: '未分组',
+        maxGroupStocks: MAX_GROUP_STOCKS,
+        createGroup: (index, name) => createWatchGroup(index, name),
+      })
+      setWatchGroups(result.groups)
+      if (Object.keys(result.importedNames).length > 0) {
+        setStockNameOverrides((prev) => ({ ...prev, ...result.importedNames }))
+      }
+      const skippedCount =
+        parsed.invalidCount + result.duplicateCount + result.limitCount
+      setWatchGroupCsvNotice({
+        kind: skippedCount > 0 ? 'error' : 'success',
+        text:
+          `已合并 ${result.createdCount} 个新分组、导入 ${result.addedCount} 个标的` +
+          (skippedCount > 0
+            ? `；跳过 ${skippedCount} 行（重复 ${result.duplicateCount}、超出分组上限 ${result.limitCount}、无效 ${parsed.invalidCount}）。`
+            : '。'),
+      })
+    } catch (error) {
+      setWatchGroupCsvNotice({
+        kind: 'error',
+        text: `分组 CSV 导入失败：${error instanceof Error ? error.message : String(error)}`,
+      })
+    } finally {
+      input.value = ''
+    }
   }
 
   const handleAddWatchGroup = () => {
@@ -2935,7 +3064,34 @@ function App() {
                 重命名标签
               </button>
             )}
+          <button
+            type="button"
+            className="button-secondary"
+            onClick={handleExportWatchGroups}
+          >
+            导出分组 CSV
+          </button>
+          <label className="file-button">
+            导入分组 CSV
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              onChange={handleImportWatchGroups}
+            />
+          </label>
         </div>
+        {watchGroupCsvNotice && (
+          <p
+            className={`helper-text${watchGroupCsvNotice.kind === 'error' ? ' error' : ''}`}
+            role="status"
+          >
+            {watchGroupCsvNotice.text}
+          </p>
+        )}
+        <p className="helper-text">
+          导入会按分组名称合并，不覆盖现有内容；重复标的自动跳过，普通分组仍最多 15 个标的。「未分组」不限数量。
+          CSV 列为 group_name、code、stock_name，空代码行用于保留空分组。
+        </p>
 
         {pendingDeleteGroup && (
           <div className="watch-group-delete-overlay">
@@ -3077,7 +3233,7 @@ function App() {
                 key={stock.code}
                 type="button"
                 className="button-secondary"
-                onClick={() => addWatchStockCode(stock.code)}
+                onClick={() => addWatchStockCode(stock.code, stock.name)}
               >
                 {stock.name}（{stock.code} · {stock.category}）
               </button>
@@ -3090,7 +3246,7 @@ function App() {
         </p>
 
         <div className="table-wrap">
-          <table>
+          <table className="stock-capital-flow-table">
             <thead>
               <tr>
                 <th>代码</th>
@@ -3112,7 +3268,7 @@ function App() {
                 return (
                   <tr key={code}>
                     <td>{code}</td>
-                    <td>{item?.name ?? '—'}</td>
+                    <td>{item?.name ?? stockNameOverrides[code] ?? '—'}</td>
                     <td>{item?.price != null ? item.price.toFixed(2) : '—'}</td>
                     <td style={{ color: netColor(item?.changePct ?? null) }}>
                       {item?.changePct != null
@@ -3185,6 +3341,86 @@ function App() {
                   <td colSpan={11}>
                     当前分组暂无标的。请在上方输入股票/ETF代码或名称添加到「
                     {activeGroup?.name ?? '分组'}」。
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* 资金方向估算（实验性代理指标）：与上方分组联动，仅供内部观察 */}
+      <section className="panel">
+        <div className="section-title">
+          <h2>
+            资金方向估算
+            <span className="tag-experimental">实验</span>
+          </h2>
+          <p>
+            用公开的 1 分钟分时数据按 CLV（收盘在高低区间中的位置）加权成交额，估算当前分组标的的
+            <strong>买卖压力方向</strong>：强度 &gt; 0 偏流入、&lt; 0 偏流出，区间为 [-1, 1]。
+            该指标为<strong>聚合分时数据估算的代理值，不是真实主力资金，也不含逐笔 Level-2，无法识别拆单/暗盘资金，亦不用于预测涨跌</strong>
+            ，仅作内部方向观察。「最近 15 分钟」列反映方向是否在延续。
+            {capitalDirectionUpdatedAt
+              ? ` 最近更新 ${capitalDirectionUpdatedAt.toLocaleTimeString('zh-CN', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })}`
+              : ''}
+          </p>
+        </div>
+
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>代码</th>
+                <th>名称</th>
+                <th>估算方向</th>
+                <th>估算强度</th>
+                <th>最近 15 分钟</th>
+                <th>今日成交额</th>
+                <th>与主力资金</th>
+              </tr>
+            </thead>
+            <tbody>
+              {activeGroupCodes.map((code) => {
+                const dir = capitalDirection?.items.find((item) => item.code === code)
+                const stock = stockFlow?.stocks.find((s) => s.code === code)
+                const mainNet = stock?.mainNet ?? null
+                const sameDir =
+                  dir?.norm != null && mainNet != null
+                    ? Math.sign(dir.norm) === Math.sign(mainNet)
+                    : null
+                return (
+                  <tr key={code}>
+                    <td>{code}</td>
+                    <td>{stock?.name ?? '—'}</td>
+                    <td style={{ color: netColor(dir?.norm ?? null) }}>
+                      {directionLabel[dir?.direction ?? 'unknown']}
+                    </td>
+                    <td style={{ color: netColor(dir?.norm ?? null) }}>
+                      {dir?.norm != null
+                        ? `${dir.norm > 0 ? '+' : ''}${dir.norm.toFixed(3)}`
+                        : '—'}
+                    </td>
+                    <td style={{ color: netColor(dir?.recentNorm ?? null) }}>
+                      {dir?.recentNorm != null
+                        ? `${dir.recentNorm > 0 ? '+' : ''}${dir.recentNorm.toFixed(3)}`
+                        : '—'}
+                    </td>
+                    <td>{formatYi(dir?.amount ?? null)}</td>
+                    <td>
+                      {sameDir === null ? '—' : sameDir ? '同向' : '不同向'}
+                    </td>
+                  </tr>
+                )
+              })}
+              {activeGroupCodes.length === 0 && (
+                <tr>
+                  <td colSpan={7}>
+                    当前分组暂无标的。请在上方「个股 / ETF 资金流向」中添加标的。
                   </td>
                 </tr>
               )}
