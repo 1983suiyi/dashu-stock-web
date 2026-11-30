@@ -12,11 +12,16 @@ import { getIndustryCycle } from './industry-cycle.mjs'
 import { getStockValuation } from './stock-valuation.mjs'
 import { queryIndexHistory } from './index-history.mjs'
 import {
-  queryCapitalFlow,
-  queryStockCapitalFlow,
-  queryCapitalDirection,
   searchStocks,
 } from './capital-flow.mjs'
+import { getSessionUser } from './auth.mjs'
+import {
+  getCapitalDirectionForRequest,
+  getCapitalFlowForRequest,
+  getStockCapitalFlowForRequest,
+  handleClosingFlowRoute,
+  startClosingCapitalFlowScheduler,
+} from './closing-capital-flow.mjs'
 import { handleAccountApi } from './api.mjs'
 import {
   handleDailyMarketRoute,
@@ -100,6 +105,8 @@ const server = createServer(async (req, res) => {
 
   // 账号相关接口（/api/auth/* 与 /api/admin/*）
   if (await handleAccountApi(req, res, url)) return
+
+  if (await handleClosingFlowRoute(req, res, url)) return
 
   if (await handleDailyMarketRoute(req, res, url)) return
 
@@ -190,7 +197,7 @@ const server = createServer(async (req, res) => {
 
   if (url.pathname === '/api/capital-flow') {
     try {
-      const result = await queryCapitalFlow()
+      const result = await getCapitalFlowForRequest()
       sendJson(res, 200, result)
     } catch (error) {
       sendJson(res, 500, {
@@ -201,8 +208,14 @@ const server = createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/stock-capital-flow') {
+    const codes = url.searchParams.get('codes') ?? ''
     try {
-      const result = await queryStockCapitalFlow(url.searchParams.get('codes') ?? '')
+      const session = getSessionUser(req)
+      const result = await getStockCapitalFlowForRequest({
+        userId: session?.user?.id,
+        realtimeEnabled: Boolean(session?.user?.realtimeEnabled),
+        codes,
+      })
       sendJson(res, 200, result)
     } catch (error) {
       sendJson(res, 500, {
@@ -213,8 +226,14 @@ const server = createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/capital-direction') {
+    const codes = url.searchParams.get('codes') ?? ''
     try {
-      const result = await queryCapitalDirection(url.searchParams.get('codes') ?? '')
+      const session = getSessionUser(req)
+      const result = await getCapitalDirectionForRequest({
+        userId: session?.user?.id,
+        realtimeEnabled: Boolean(session?.user?.realtimeEnabled),
+        codes,
+      })
       sendJson(res, 200, result)
     } catch (error) {
       sendJson(res, 500, {
@@ -240,6 +259,7 @@ const server = createServer(async (req, res) => {
 })
 
 startDailyMarketScheduler()
+startClosingCapitalFlowScheduler()
 
 server.listen(PORT, HOST, () => {
   console.log(`大数选股服务已启动: http://${HOST}:${PORT}`)

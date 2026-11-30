@@ -693,6 +693,7 @@ type CapitalFlowPayload = {
 const STOCK_FLOW_REFRESH_MS = 30_000
 /** 「实时行情」页自选分组的本地存储键 */
 const WATCH_GROUPS_KEY = 'dashu-realtime-watchgroups'
+const WATCH_GROUP_DEVICE_ID_KEY = 'dashu-realtime-watch-device-id'
 /** 旧版扁平自选列表的存储键（仅用于迁移） */
 const REALTIME_WATCHLIST_KEY = 'dashu-realtime-watchlist'
 /** 系统分组：收纳尚未分配到命名标签的标的 */
@@ -827,11 +828,18 @@ const loadWatchGroups = (): WatchGroup[] => {
   ])
 }
 
-const saveWatchGroups = (groups: WatchGroup[]) => {
+const loadWatchGroupDeviceId = () => {
   try {
-    localStorage.setItem(WATCH_GROUPS_KEY, JSON.stringify(groups))
+    const saved = localStorage.getItem(WATCH_GROUP_DEVICE_ID_KEY)
+    if (saved) return saved
+    const created =
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
+    localStorage.setItem(WATCH_GROUP_DEVICE_ID_KEY, created)
+    return created
   } catch {
-    // 写入失败不影响主流程
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
   }
 }
 
@@ -960,6 +968,7 @@ function App() {
   const [capitalFlowUpdatedAt, setCapitalFlowUpdatedAt] = useState<Date | null>(null)
   // 个股资金流：按分组管理自选股，仅当前分组中的股票会被查询
   const [watchGroups, setWatchGroups] = useState<WatchGroup[]>(() => loadWatchGroups())
+  const [watchGroupDeviceId] = useState(() => loadWatchGroupDeviceId())
   const [activeGroupId, setActiveGroupId] = useState('')
   const [creatingGroup, setCreatingGroup] = useState(false)
   const [newGroupName, setNewGroupName] = useState('')
@@ -1844,10 +1853,34 @@ function App() {
     return () => window.clearInterval(timer)
   }, [activeView])
 
-  // 自选分组持久化到本地，刷新页面后仍保留
+  // 自选分组持久化：写本地 + 异步同步云端（多设备共享）
   useEffect(() => {
-    saveWatchGroups(watchGroups)
+    syncSave('watchGroups', watchGroups)
   }, [watchGroups])
+
+  useEffect(() => {
+    if (!user?.realtimeEnabled) return
+    const codes = [...new Set(watchGroups.flatMap((group) => group.codes))]
+    let cancelled = false
+    let retryTimer = 0
+    const syncWatchlist = async (attempt = 0) => {
+      const result = await apiSend('/api/realtime-watchlist', 'PUT', {
+        deviceId: watchGroupDeviceId,
+        codes,
+      })
+      if (!cancelled && !result.ok && attempt < 3) {
+        retryTimer = window.setTimeout(
+          () => void syncWatchlist(attempt + 1),
+          1_000 * 2 ** attempt,
+        )
+      }
+    }
+    void syncWatchlist()
+    return () => {
+      cancelled = true
+      window.clearTimeout(retryTimer)
+    }
+  }, [watchGroups, watchGroupDeviceId, user?.id, user?.realtimeEnabled])
 
   // 保证当前分组始终有效（首次进入或删除分组后回退到第一个分组）
   useEffect(() => {

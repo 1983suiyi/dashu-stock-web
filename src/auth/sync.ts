@@ -16,6 +16,7 @@ const KEY_TO_KIND: Record<string, string> = {
   'dashu-total-assets': 'totalAssets',
   'dashu-capital-events': 'capitalEvents',
   'dashu-workspace-archives': 'archives',
+  'dashu-realtime-watchgroups': 'watchGroups',
 }
 
 const ALL_KINDS = Object.values(KEY_TO_KIND)
@@ -92,7 +93,7 @@ export const syncOnLogin = async (userId: number): Promise<void> => {
 
   if (!alreadyMigrated && hasLocalUserData()) {
     const confirmed = window.confirm(
-      '检测到浏览器本地已有持仓/资金数据，是否导入到当前账号？（仅执行一次，导入后可在多设备同步）',
+      '检测到浏览器本地已有自选分组/持仓/资金数据，是否导入到当前账号？（仅执行一次，导入后可在多设备同步）',
     )
     if (confirmed) {
       for (const kind of ALL_KINDS) {

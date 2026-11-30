@@ -6,9 +6,6 @@ import { getIndustryCycle } from './server/industry-cycle.mjs'
 import { getStockValuation } from './server/stock-valuation.mjs'
 import { queryIndexHistory } from './server/index-history.mjs'
 import {
-  queryCapitalFlow,
-  queryStockCapitalFlow,
-  queryCapitalDirection,
   searchStocks,
 } from './server/capital-flow.mjs'
 
@@ -20,6 +17,7 @@ const klineApiPlugin = (): Plugin => ({
   name: 'dashu-kline-api',
   configureServer(server) {
     let stopDailyMarketScheduler: (() => void) | undefined
+    let stopClosingFlowScheduler: (() => void) | undefined
     server.middlewares.use((req, res, next) => {
       if (!req.url) {
         next()
@@ -73,6 +71,23 @@ const klineApiPlugin = (): Plugin => ({
         return
       }
 
+      if (url.pathname === '/api/realtime-watchlist') {
+        import(/* @vite-ignore */ closingFlowUrl())
+          .then(({ handleClosingFlowRoute }) =>
+            handleClosingFlowRoute(req as never, res as never, url),
+          )
+          .catch((error: unknown) =>
+            sendJson(500, {
+              ok: false,
+              error: {
+                code: 'INTERNAL',
+                message: error instanceof Error ? error.message : String(error),
+              },
+            }),
+          )
+        return
+      }
+
       if (url.pathname.startsWith('/api/industry-cycle')) {
         getIndustryCycle()
           .then((payload) => sendJson(200, payload))
@@ -121,8 +136,13 @@ const klineApiPlugin = (): Plugin => ({
       }
 
       if (url.pathname.startsWith('/api/capital-flow')) {
-        queryCapitalFlow()
-          .then((payload) => sendJson(200, payload))
+        import(/* @vite-ignore */ closingFlowUrl())
+          .then(({ getCapitalFlowForRequest }) =>
+            getCapitalFlowForRequest(),
+          )
+          .then((payload) => {
+            sendJson(200, payload)
+          })
           .catch((error: unknown) =>
             sendJson(500, {
               error: `资金流向异常：${error instanceof Error ? error.message : String(error)}`,
@@ -132,8 +152,22 @@ const klineApiPlugin = (): Plugin => ({
       }
 
       if (url.pathname.startsWith('/api/stock-capital-flow')) {
-        queryStockCapitalFlow(url.searchParams.get('codes') ?? '')
-          .then((payload) => sendJson(200, payload))
+        const codes = url.searchParams.get('codes') ?? ''
+        Promise.all([
+          import(/* @vite-ignore */ closingFlowUrl()),
+          import(/* @vite-ignore */ authUrl()),
+        ])
+          .then(([closing, auth]) => {
+            const session = auth.getSessionUser(req as never)
+            return closing.getStockCapitalFlowForRequest({
+              userId: session?.user?.id,
+              realtimeEnabled: Boolean(session?.user?.realtimeEnabled),
+              codes,
+            })
+          })
+          .then((payload) => {
+            sendJson(200, payload)
+          })
           .catch((error: unknown) =>
             sendJson(500, {
               error: `个股资金流向异常：${error instanceof Error ? error.message : String(error)}`,
@@ -143,8 +177,22 @@ const klineApiPlugin = (): Plugin => ({
       }
 
       if (url.pathname.startsWith('/api/capital-direction')) {
-        queryCapitalDirection(url.searchParams.get('codes') ?? '')
-          .then((payload) => sendJson(200, payload))
+        const codes = url.searchParams.get('codes') ?? ''
+        Promise.all([
+          import(/* @vite-ignore */ closingFlowUrl()),
+          import(/* @vite-ignore */ authUrl()),
+        ])
+          .then(([closing, auth]) => {
+            const session = auth.getSessionUser(req as never)
+            return closing.getCapitalDirectionForRequest({
+              userId: session?.user?.id,
+              realtimeEnabled: Boolean(session?.user?.realtimeEnabled),
+              codes,
+            })
+          })
+          .then((payload) => {
+            sendJson(200, payload)
+          })
           .catch((error: unknown) =>
             sendJson(500, {
               error: `资金方向估算异常：${error instanceof Error ? error.message : String(error)}`,
@@ -178,22 +226,37 @@ const klineApiPlugin = (): Plugin => ({
         )
     })
 
-    if (process.env.DAILY_MARKET_SCHEDULER_ENABLED === '1') {
+    const dailySchedulerEnabled =
+      process.env.DAILY_MARKET_SCHEDULER_ENABLED === '1'
+    const closingSchedulerEnabled =
+      process.env.CLOSING_CAPITAL_FLOW_SCHEDULER_ENABLED === '1'
+    if (dailySchedulerEnabled || closingSchedulerEnabled) {
       void (async () => {
-        const [{ fetchRealMarketData }, { startDailyMarketScheduler }] =
-          await Promise.all([
-            server.ssrLoadModule('/src/lib/eastmoney.ts'),
-            import(/* @vite-ignore */ dailyMarketUrl()),
-          ])
-        stopDailyMarketScheduler = startDailyMarketScheduler({
-          fetchMarketData: fetchRealMarketData,
-        })
+        const { startClosingCapitalFlowScheduler } = await import(
+          /* @vite-ignore */ closingFlowUrl()
+        )
+        if (dailySchedulerEnabled) {
+          const [{ fetchRealMarketData }, { startDailyMarketScheduler }] =
+            await Promise.all([
+              server.ssrLoadModule('/src/lib/eastmoney.ts'),
+              import(/* @vite-ignore */ dailyMarketUrl()),
+            ])
+          stopDailyMarketScheduler = startDailyMarketScheduler({
+            fetchMarketData: fetchRealMarketData,
+          })
+        }
+        if (closingSchedulerEnabled) {
+          stopClosingFlowScheduler = startClosingCapitalFlowScheduler()
+        }
       })().catch((error: unknown) => {
-        console.error('[daily-market] 开发环境调度器启动失败', error)
+        console.error('[scheduler] 开发环境调度器启动失败', error)
       })
     }
 
-    server.httpServer?.once('close', () => stopDailyMarketScheduler?.())
+    server.httpServer?.once('close', () => {
+      stopDailyMarketScheduler?.()
+      stopClosingFlowScheduler?.()
+    })
   },
 })
 
@@ -203,6 +266,8 @@ const entry = (name: string) => fileURLToPath(new URL(`./${name}`, import.meta.u
 // （其模块链依赖 node:sqlite，构建期不应加载）。
 const serverApiUrl = () => new URL('./server/api.mjs', import.meta.url).href
 const dailyMarketUrl = () => new URL('./server/daily-market.mjs', import.meta.url).href
+const closingFlowUrl = () => new URL('./server/closing-capital-flow.mjs', import.meta.url).href
+const authUrl = () => new URL('./server/auth.mjs', import.meta.url).href
 
 // https://vitejs.dev/config/
 export default defineConfig({

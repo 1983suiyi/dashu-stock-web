@@ -73,6 +73,53 @@ db.exec(`
     PRIMARY KEY (user_id, kind)
   );
 
+  -- 实时行情自选代码，按账号与浏览器设备分别保存，收盘任务按账号合并去重
+  CREATE TABLE IF NOT EXISTS realtime_watchlists (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    device_id  TEXT    NOT NULL,
+    codes_json TEXT    NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, device_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_watchlists_updated ON realtime_watchlists(updated_at);
+
+  -- 收盘抓取任务使用日期唯一键，避免多进程/多容器重复触发
+  CREATE TABLE IF NOT EXISTS capital_flow_close_jobs (
+    trade_date TEXT PRIMARY KEY,
+    status     TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_error TEXT
+  );
+
+  -- 全市场收盘资金流快照
+  CREATE TABLE IF NOT EXISTS capital_flow_market_snapshots (
+    trade_date   TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    captured_at  INTEGER NOT NULL
+  );
+
+  -- 盘中最近一次有效个股流向，收盘抓取失败时作为当日最后有效数据回退
+  CREATE TABLE IF NOT EXISTS capital_flow_user_last_good (
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    trade_date   TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    code         TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, trade_date, kind, code)
+  );
+
+  -- 用户所有设备自选股合并后的收盘资金流快照
+  CREATE TABLE IF NOT EXISTS capital_flow_user_snapshots (
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    trade_date  TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    payload_json TEXT,
+    captured_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, trade_date)
+  );
+
   -- 市场温度（公共）
   CREATE TABLE IF NOT EXISTS market_temperature (
     date              TEXT    PRIMARY KEY,
