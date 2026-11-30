@@ -472,6 +472,15 @@ th {
   white-space: nowrap;
 }
 
+.capital-direction-table {
+  min-width: 1760px;
+}
+
+.capital-direction-table th,
+.capital-direction-table td {
+  white-space: nowrap;
+}
+
 .status.ok {
   color: #9ef0bf;
   background: rgba(49, 189, 108, 0.14);

@@ -572,15 +572,33 @@ export const clvOf = (bar) => {
   return range > 0 ? (bar.c - bar.l - (bar.h - bar.c)) / range : 0
 }
 
-/** 窗口内 CLV 加权成交额归一值：Σ CLV×成交额 / Σ 成交额，落于 [-1,1]。 */
+/**
+ * 窗口内按成交额归一的 CLV 压力分解。
+ * inflowStrength/outflowStrength 分别在 [0,1]，norm = 流入压力 - 流出压力。
+ */
 export const windowPressure = (bars) => {
-  let num = 0
+  let inflow = 0
+  let outflow = 0
   let den = 0
   for (const b of bars) {
-    num += clvOf(b) * b.a
+    const clv = clvOf(b)
+    inflow += Math.max(clv, 0) * b.a
+    outflow += Math.max(-clv, 0) * b.a
     den += b.a
   }
-  return den > 0 ? { norm: num / den, amount: den } : { norm: null, amount: 0 }
+  return den > 0
+    ? {
+        norm: (inflow - outflow) / den,
+        inflowStrength: inflow / den,
+        outflowStrength: outflow / den,
+        amount: den,
+      }
+    : {
+        norm: null,
+        inflowStrength: null,
+        outflowStrength: null,
+        amount: 0,
+      }
 }
 
 export const classifyCapitalDirection = (norm) =>
@@ -602,7 +620,8 @@ export const classifyCapitalDirection = (norm) =>
  * 说明：该指标来自聚合分时数据，不含逐笔 Level-2，无法识别拆单/暗盘资金，
  * 也不能预测涨跌；仅供内部观察「资金方向」的近似刻画。
  *
- * 返回：{ items: [{ code, direction, norm, recentNorm, amount, bars }] }
+ * 返回：{ items: [{ code, direction, norm, inflowStrength, outflowStrength,
+ *   recentNorm, recentInflowStrength, recentOutflowStrength, amount, bars }] }
  * 数据缺失时对应字段返回 null，direction 为 'unknown'。
  */
 export const queryCapitalDirection = async (codes) => {
@@ -633,15 +652,35 @@ export const queryCapitalDirection = async (codes) => {
           code,
           direction: 'unknown',
           norm: null,
+          inflowStrength: null,
+          outflowStrength: null,
           recentNorm: null,
+          recentInflowStrength: null,
+          recentOutflowStrength: null,
           amount: null,
           bars: bars.length,
         }
       }
-      const { norm, amount } = windowPressure(bars)
-      const { norm: recentNorm } = windowPressure(bars.slice(-DIRECTION_WINDOW))
+      const { norm, inflowStrength, outflowStrength, amount } =
+        windowPressure(bars)
+      const {
+        norm: recentNorm,
+        inflowStrength: recentInflowStrength,
+        outflowStrength: recentOutflowStrength,
+      } = windowPressure(bars.slice(-DIRECTION_WINDOW))
       const direction = classifyCapitalDirection(norm)
-      return { code, direction, norm, recentNorm, amount, bars: bars.length }
+      return {
+        code,
+        direction,
+        norm,
+        inflowStrength,
+        outflowStrength,
+        recentNorm,
+        recentInflowStrength,
+        recentOutflowStrength,
+        amount,
+        bars: bars.length,
+      }
     }),
   )
 

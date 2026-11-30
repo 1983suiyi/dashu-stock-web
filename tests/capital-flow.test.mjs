@@ -21,10 +21,28 @@ test('window pressure is turnover-weighted and returns null with no turnover', (
   ])
   assert.equal(weighted.amount, 3)
   assert.ok(Math.abs(weighted.norm - 1 / 3) < 1e-12)
+  assert.ok(Math.abs(weighted.inflowStrength - 2 / 3) < 1e-12)
+  assert.ok(Math.abs(weighted.outflowStrength - 1 / 3) < 1e-12)
   assert.deepEqual(windowPressure([{ c: 9, h: 10, l: 8, a: 0 }]), {
     norm: null,
+    inflowStrength: null,
+    outflowStrength: null,
     amount: 0,
   })
+})
+
+test('inflow and outflow pressure can both be nonzero and reconcile to net strength', () => {
+  const result = windowPressure([
+    { c: 9, h: 10, l: 0, a: 100 },
+    { c: 4, h: 10, l: 0, a: 100 },
+  ])
+
+  assert.equal(result.inflowStrength, 0.4)
+  assert.equal(result.outflowStrength, 0.1)
+  assert.ok(
+    Math.abs(result.norm - (result.inflowStrength - result.outflowStrength)) <
+      1e-12,
+  )
 })
 
 test('capital direction applies strict thresholds and handles missing values', () => {

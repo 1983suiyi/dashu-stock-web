@@ -725,7 +725,11 @@ type CapitalDirectionItem = {
   code: string
   direction: CapitalDirectionKind
   norm: number | null
+  inflowStrength: number | null
+  outflowStrength: number | null
   recentNorm: number | null
+  recentInflowStrength: number | null
+  recentOutflowStrength: number | null
   amount: number | null
   bars: number
 }
@@ -835,6 +839,10 @@ const saveWatchGroups = (groups: WatchGroup[]) => {
 /** 净额（元）→ 亿元展示，缺失显示「—」 */
 const formatYi = (v: number | null) =>
   v === null ? '—' : `${v > 0 ? '+' : ''}${(v / 1e8).toFixed(2)}亿`
+
+/** 归一化买卖压力（0–1）→ 百分比展示，不代表真实资金金额。 */
+const pressureView = (v: number | null) =>
+  v === null ? '—' : `${(v * 100).toFixed(1)}%`
 
 /** 资金流正负着色：流入红、流出绿 */
 const netColor = (v: number | null) =>
@@ -3358,9 +3366,10 @@ function App() {
           </h2>
           <p>
             用公开的 1 分钟分时数据按 CLV（收盘在高低区间中的位置）加权成交额，估算当前分组标的的
-            <strong>买卖压力方向</strong>：强度 &gt; 0 偏流入、&lt; 0 偏流出，区间为 [-1, 1]。
+            <strong>买卖压力方向与强度</strong>：日内/近 15 分钟分别展示净强度及流入、流出压力（0–100%），
+            净强度 = 流入压力 − 流出压力。
             该指标为<strong>聚合分时数据估算的代理值，不是真实主力资金，也不含逐笔 Level-2，无法识别拆单/暗盘资金，亦不用于预测涨跌</strong>
-            ，仅作内部方向观察。「最近 15 分钟」列反映方向是否在延续。
+            ，压力百分比不代表实际资金金额，仅作内部方向观察。
             {capitalDirectionUpdatedAt
               ? ` 最近更新 ${capitalDirectionUpdatedAt.toLocaleTimeString('zh-CN', {
                   hour: '2-digit',
@@ -3372,14 +3381,18 @@ function App() {
         </div>
 
         <div className="table-wrap">
-          <table>
+          <table className="capital-direction-table">
             <thead>
               <tr>
                 <th>代码</th>
                 <th>名称</th>
                 <th>估算方向</th>
-                <th>估算强度</th>
-                <th>最近 15 分钟</th>
+                <th>日内净强度</th>
+                <th>日内流入压力</th>
+                <th>日内流出压力</th>
+                <th>近 15 分钟净强度</th>
+                <th>近 15 分钟流入压力</th>
+                <th>近 15 分钟流出压力</th>
                 <th>今日成交额</th>
                 <th>与主力资金</th>
               </tr>
@@ -3405,10 +3418,38 @@ function App() {
                         ? `${dir.norm > 0 ? '+' : ''}${dir.norm.toFixed(3)}`
                         : '—'}
                     </td>
+                    <td style={{ color: netColor(dir?.inflowStrength ?? null) }}>
+                      {pressureView(dir?.inflowStrength ?? null)}
+                    </td>
+                    <td
+                      style={{
+                        color:
+                          dir?.outflowStrength == null
+                            ? 'inherit'
+                            : netColor(-dir.outflowStrength),
+                      }}
+                    >
+                      {pressureView(dir?.outflowStrength ?? null)}
+                    </td>
                     <td style={{ color: netColor(dir?.recentNorm ?? null) }}>
                       {dir?.recentNorm != null
                         ? `${dir.recentNorm > 0 ? '+' : ''}${dir.recentNorm.toFixed(3)}`
                         : '—'}
+                    </td>
+                    <td
+                      style={{ color: netColor(dir?.recentInflowStrength ?? null) }}
+                    >
+                      {pressureView(dir?.recentInflowStrength ?? null)}
+                    </td>
+                    <td
+                      style={{
+                        color:
+                          dir?.recentOutflowStrength == null
+                            ? 'inherit'
+                            : netColor(-dir.recentOutflowStrength),
+                      }}
+                    >
+                      {pressureView(dir?.recentOutflowStrength ?? null)}
                     </td>
                     <td>{formatYi(dir?.amount ?? null)}</td>
                     <td>
@@ -3419,7 +3460,7 @@ function App() {
               })}
               {activeGroupCodes.length === 0 && (
                 <tr>
-                  <td colSpan={7}>
+                  <td colSpan={11}>
                     当前分组暂无标的。请在上方「个股 / ETF 资金流向」中添加标的。
                   </td>
                 </tr>
