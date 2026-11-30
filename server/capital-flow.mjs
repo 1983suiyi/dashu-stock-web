@@ -168,7 +168,7 @@ const fetchAmountTrend = async (secid) => {
   return { todayAmount, yesterdayAmount }
 }
 
-/** 历史成交额：取最近 8 个交易日，按日期精确匹配昨日与前日（而非固定倒数第二条）。
+/** 历史成交额：取最近 8 个交易日，按日期匹配上一交易日。
  *  作为分时接口的降级方案，返回全天成交额。 */
 const fetchAmountHistory = async (secid) => {
   const url =
@@ -181,7 +181,7 @@ const fetchAmountHistory = async (secid) => {
   try {
     json = await fetchJson(url, 8)
   } catch {
-    return { yesterday: null, dayBefore: null }
+    return { yesterday: null }
   }
   const klines = json?.data?.klines ?? []
   const map = new Map()
@@ -191,23 +191,22 @@ const fetchAmountHistory = async (secid) => {
     // 字段顺序：日期,开盘,收盘,最高,最低,成交量,成交额
     map.set(parts[0], { date: parts[0], amount: Number(parts[6] ?? 0) })
   }
-  // 按日期找昨日、前日（从最近自然日往前找，跳过非交易日）
-  const [today, yesterday, dayBefore] = recentDates(3)
+  // 按日期找上一交易日，跳过周末和休市日
+  const [, yesterday] = recentDates(2)
+  const sorted = [...map.keys()].sort().reverse()
   const findPrev = (dateStr) => {
     // 优先精确匹配；若当日无数据（非交易日），取该日期之前最近的一条
     if (map.has(dateStr)) return map.get(dateStr)
-    const sorted = [...map.keys()].sort().reverse()
     const prev = sorted.find((k) => k < dateStr)
     return prev ? map.get(prev) : null
   }
   return {
     yesterday: findPrev(yesterday),
-    dayBefore: findPrev(dayBefore),
   }
 }
 
 /**
- * 历史资金流：取最近 8 个交易日，按日期精确匹配昨日与前日（而非固定倒数第二条）。
+ * 历史资金流：取最近 8 个交易日，按日期匹配上一交易日。
  * 最新日期用于判断今日是否交易日，避免额外请求。
  */
 const fetchHistory = async (secid) => {
@@ -232,8 +231,8 @@ const fetchHistory = async (secid) => {
   }
   const sorted = [...map.keys()].sort()
   const latestDate = sorted.length ? sorted[sorted.length - 1] : ''
-  // 按日期找昨日、前日（从最近自然日往前找，跳过非交易日）
-  const [today, yesterday, dayBefore] = recentDates(3)
+  // 按日期找上一交易日，跳过周末和休市日
+  const [today, yesterday] = recentDates(2)
   const findPrev = (dateStr) => {
     if (map.has(dateStr)) return map.get(dateStr)
     const prev = sorted.slice().reverse().find((k) => k < dateStr)
@@ -243,7 +242,6 @@ const fetchHistory = async (secid) => {
     latestDate,
     today: map.has(today) ? map.get(today) : null,
     yesterday: findPrev(yesterday),
-    dayBefore: findPrev(dayBefore),
   }
 }
 
@@ -286,7 +284,7 @@ export const queryCapitalFlow = async () => {
       safe(fetchRealtime(), []),
       safe(
         Promise.all(INDICES.map((idx) => fetchHistory(idx.secid))),
-        INDICES.map(() => ({ latestDate: '', yesterday: null, dayBefore: null })),
+        INDICES.map(() => ({ latestDate: '', yesterday: null })),
       ),
       safe(fetchAmountRealtime(), { sh: 0, sz: 0 }),
       safe(
@@ -295,7 +293,7 @@ export const queryCapitalFlow = async () => {
       ),
       safe(
         Promise.all(amountIndices.map((idx) => fetchAmountHistory(idx.secid))),
-        amountIndices.map(() => ({ yesterday: null, dayBefore: null })),
+        amountIndices.map(() => ({ yesterday: null })),
       ),
     ])
 
@@ -308,10 +306,8 @@ export const queryCapitalFlow = async () => {
   const todayList = tradingDay ? todayListRaw : []
 
   const yesterdayList = historyList.map((h) => h.yesterday)
-  const dayBeforeList = historyList.map((h) => h.dayBefore)
   const todayHistoryList = historyList.map((h) => h.today)
   const amountYesterdayList = amountHistoryList.map((h) => h.yesterday)
-  const amountDayBeforeList = amountHistoryList.map((h) => h.dayBefore)
 
   // 今日成交额：优先用分时接口（与昨日同时段口径一致）；失败则用腾讯实时
   const trendToday = amountTrendList.reduce((s, t) => s + (t?.todayAmount || 0), 0)
@@ -364,10 +360,6 @@ export const queryCapitalFlow = async () => {
     )
   }
   // 成交额：仅上证(0) + 深证(1)，对应沪深两市，与同花顺口径一致
-  const sumAmount = (list) => {
-    if (!list[0] || list[0].amount == null || !list[1] || list[1].amount == null) return null
-    return Number(list[0].amount) + Number(list[1].amount)
-  }
   const marketTotal = {
     today: tradingDay
       ? {
@@ -385,14 +377,6 @@ export const queryCapitalFlow = async () => {
       smallNet: sumField(yesterdayList, 'smallNet'),
       combined: sumCombined(yesterdayList),
       amount: yesterdayAmount,
-    },
-    dayBefore: {
-      date: dayBeforeList[0]?.date ?? '',
-      mainNet: sumField(dayBeforeList, 'mainNet'),
-      superLargeNet: sumField(dayBeforeList, 'superLargeNet'),
-      smallNet: sumField(dayBeforeList, 'smallNet'),
-      combined: sumCombined(dayBeforeList),
-      amount: sumAmount(amountDayBeforeList),
     },
   }
 

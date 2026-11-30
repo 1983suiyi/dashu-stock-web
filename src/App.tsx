@@ -680,7 +680,6 @@ type CapitalFlowIndex = {
 type CapitalFlowTotal = {
   today: CapitalFlowItem | null
   yesterday: (CapitalFlowItem & { date: string }) | null
-  dayBefore: (CapitalFlowItem & { date: string }) | null
 }
 
 type CapitalFlowPayload = {
@@ -2707,7 +2706,7 @@ function App() {
           <div className="hero-tags">
             <span>上证点位定仓位</span>
             <span>主力/超大单/散户资金</span>
-            <span>昨日与前天对比</span>
+            <span>与上一交易日对比</span>
             <span>总成交额</span>
           </div>
         </div>
@@ -2840,12 +2839,12 @@ function App() {
             {/* 全市场合计 */}
             {(() => {
               const total = capitalFlow.marketTotal
-              const totalDims: { label: string; today: number | null; yest: number | null; yestDate: string; db: number | null; dbDate: string; highlight?: boolean; isAmount?: boolean }[] = [
-                { label: '主力净流入', today: total.today?.mainNet ?? null, yest: total.yesterday?.mainNet ?? null, yestDate: total.yesterday?.date ?? '', db: total.dayBefore?.mainNet ?? null, dbDate: total.dayBefore?.date ?? '' },
-                { label: '超大单', today: total.today?.superLargeNet ?? null, yest: total.yesterday?.superLargeNet ?? null, yestDate: total.yesterday?.date ?? '', db: total.dayBefore?.superLargeNet ?? null, dbDate: total.dayBefore?.date ?? '' },
-                { label: '小单(散户)', today: total.today?.smallNet ?? null, yest: total.yesterday?.smallNet ?? null, yestDate: total.yesterday?.date ?? '', db: total.dayBefore?.smallNet ?? null, dbDate: total.dayBefore?.date ?? '' },
-                { label: '合计净流入', today: total.today?.combined ?? null, yest: total.yesterday?.combined ?? null, yestDate: total.yesterday?.date ?? '', db: total.dayBefore?.combined ?? null, dbDate: total.dayBefore?.date ?? '', highlight: true },
-                { label: '总成交额', today: total.today?.amount ?? null, yest: total.yesterday?.amount ?? null, yestDate: total.yesterday?.date ?? '', db: total.dayBefore?.amount ?? null, dbDate: total.dayBefore?.date ?? '', isAmount: true },
+              const totalDims: { label: string; today: number | null; yest: number | null; yestDate: string; highlight?: boolean; isAmount?: boolean }[] = [
+                { label: '主力净流入', today: total.today?.mainNet ?? null, yest: total.yesterday?.mainNet ?? null, yestDate: total.yesterday?.date ?? '' },
+                { label: '超大单', today: total.today?.superLargeNet ?? null, yest: total.yesterday?.superLargeNet ?? null, yestDate: total.yesterday?.date ?? '' },
+                { label: '小单(散户)', today: total.today?.smallNet ?? null, yest: total.yesterday?.smallNet ?? null, yestDate: total.yesterday?.date ?? '' },
+                { label: '合计净流入', today: total.today?.combined ?? null, yest: total.yesterday?.combined ?? null, yestDate: total.yesterday?.date ?? '', highlight: true },
+                { label: '总成交额', today: total.today?.amount ?? null, yest: total.yesterday?.amount ?? null, yestDate: total.yesterday?.date ?? '', isAmount: true },
               ]
               return (
                 <div
@@ -2864,11 +2863,8 @@ function App() {
                     {totalDims.map((d) => {
                       const todayYi = d.today !== null ? d.today / 1e8 : null
                       const yestYi = d.yest !== null ? d.yest / 1e8 : null
-                      const dbYi = d.db !== null ? d.db / 1e8 : null
                       const diffYest =
                         todayYi !== null && yestYi !== null ? todayYi - yestYi : null
-                      const diffDb =
-                        todayYi !== null && dbYi !== null ? todayYi - dbYi : null
                       // 成交额今日值用中性色；净流入今日值按正负着色
                       const todayColor = d.isAmount
                         ? 'inherit'
@@ -2919,13 +2915,6 @@ function App() {
                               {diffYest > 0 ? '↑' : diffYest < 0 ? '↓' : '→'}{' '}
                               {Math.abs(diffYest).toFixed(2)}亿
                               {d.yestDate ? `（昨${d.yestDate.slice(5)}）` : ''}
-                            </div>
-                          )}
-                          {!d.isAmount && diffDb !== null && (
-                            <div style={{ color: colorFor(diffDb), fontSize: '12px' }}>
-                              {diffDb > 0 ? '↑' : diffDb < 0 ? '↓' : '→'}{' '}
-                              {Math.abs(diffDb).toFixed(2)}亿
-                              {d.dbDate ? `（前${d.dbDate.slice(5)}）` : ''}
                             </div>
                           )}
                         </div>
