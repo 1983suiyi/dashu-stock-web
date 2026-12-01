@@ -2872,7 +2872,7 @@ function App() {
           <p className="muted">今日休市，无实时资金流向数据。</p>
         ) : (
           <>
-            {/* 全市场合计 */}
+            {/* 沪深两市合计（上证+深证） */}
             {(() => {
               const total = capitalFlow.marketTotal
               const totalDims: { label: string; today: number | null; yest: number | null; yestDate: string; highlight?: boolean; isAmount?: boolean }[] = [
@@ -2893,7 +2893,7 @@ function App() {
                   }}
                 >
                   <div style={{ fontWeight: 700, marginBottom: '10px', fontSize: '15px', color: '#60a5fa' }}>
-                    全市场合计（上证+深证+创业板+沪深300）
+                    沪深两市（上证+深证）
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '16px' }}>
                     {totalDims.map((d) => {

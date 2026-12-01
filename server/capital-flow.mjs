@@ -356,7 +356,6 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
         : null
 
   const todayFlowList = todayListRaw.map((t, i) => t || todayHistoryList[i] || null)
-  const hasTodayFlow = todayFlowList.some((t) => t !== null)
 
   const indices = INDICES.map((idx, i) => ({
     code: idx.code,
@@ -378,6 +377,13 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
       : null,
   }))
 
+  // 全市场合计 = 上证指数 + 深证成指（沪市全A股 + 深市全A股）。
+  // 创业板指成分股已包含在深证成指中，沪深300成分股分散在上证/深证中，
+  // 若四指数直接相加会严重重复计算（与东方财富「沪深两市」口径不符）。
+  const marketTodayFlowList = todayFlowList.slice(0, 2)
+  const marketYesterdayList = yesterdayList.slice(0, 2)
+  const hasMarketTodayFlow = marketTodayFlowList.some((t) => t !== null)
+
   const sumField = (list, field) => {
     if (list.some((i) => !i || i[field] === null || i[field] === undefined)) return null
     return list.reduce((s, i) => s + Number(i[field]), 0)
@@ -392,19 +398,19 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
   const marketTotal = {
     today: tradingDay
       ? {
-          mainNet: hasTodayFlow ? sumField(todayFlowList, 'mainNet') : null,
-          superLargeNet: hasTodayFlow ? sumField(todayFlowList, 'superLargeNet') : null,
-          smallNet: hasTodayFlow ? sumField(todayFlowList, 'smallNet') : null,
-          combined: hasTodayFlow ? sumCombined(todayFlowList) : null,
+          mainNet: hasMarketTodayFlow ? sumField(marketTodayFlowList, 'mainNet') : null,
+          superLargeNet: hasMarketTodayFlow ? sumField(marketTodayFlowList, 'superLargeNet') : null,
+          smallNet: hasMarketTodayFlow ? sumField(marketTodayFlowList, 'smallNet') : null,
+          combined: hasMarketTodayFlow ? sumCombined(marketTodayFlowList) : null,
           amount: todayAmount,
         }
       : null,
     yesterday: {
-      date: yesterdayList[0]?.date ?? '',
-      mainNet: sumField(yesterdayList, 'mainNet'),
-      superLargeNet: sumField(yesterdayList, 'superLargeNet'),
-      smallNet: sumField(yesterdayList, 'smallNet'),
-      combined: sumCombined(yesterdayList),
+      date: marketYesterdayList[0]?.date ?? '',
+      mainNet: sumField(marketYesterdayList, 'mainNet'),
+      superLargeNet: sumField(marketYesterdayList, 'superLargeNet'),
+      smallNet: sumField(marketYesterdayList, 'smallNet'),
+      combined: sumCombined(marketYesterdayList),
       amount: yesterdayAmount,
     },
   }
