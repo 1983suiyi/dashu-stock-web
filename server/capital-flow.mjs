@@ -35,6 +35,9 @@ const CACHE_TTL_MS = 30_000
 let cache = null
 let capitalFlowInFlight = null
 
+/** 历史资金流缓存：push2his 接口不稳定，失败时回退到最近一次成功结果，避免"与昨日对比"消失 */
+const historyCache = new Map() // secid -> { latestDate, today, yesterday }
+
 /** 个股资金流缓存：按查询的股票组合缓存，TTL 与大盘一致 */
 const stockCache = new Map()
 const stockInFlight = new Map()
@@ -247,33 +250,42 @@ const fetchHistory = async (secid, { retries = 6, timeoutMs } = {}) => {
     '?lmt=8&klt=101&fields1=f1,f2,f3,f7' +
     '&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65' +
     `&secid=${secid}`
-  const json = await fetchJson(url, retries, timeoutMs)
-  const klines = json?.data?.klines ?? []
-  const map = new Map()
-  for (const line of klines) {
-    if (!line) continue
-    const parts = line.split(',')
-    // 字段顺序：日期,主力,超大单,大单,中单,小单,主力净比,...
-    map.set(parts[0], {
-      date: parts[0],
-      mainNet: Number(parts[1] ?? 0),
-      superLargeNet: Number(parts[2] ?? 0),
-      smallNet: Number(parts[5] ?? 0),
-    })
-  }
-  const sorted = [...map.keys()].sort()
-  const latestDate = sorted.length ? sorted[sorted.length - 1] : ''
-  // 按日期找上一交易日，跳过周末和休市日
-  const [today, yesterday] = recentDates(2)
-  const findPrev = (dateStr) => {
-    if (map.has(dateStr)) return map.get(dateStr)
-    const prev = sorted.slice().reverse().find((k) => k < dateStr)
-    return prev ? map.get(prev) : null
-  }
-  return {
-    latestDate,
-    today: map.has(today) ? map.get(today) : null,
-    yesterday: findPrev(yesterday),
+  try {
+    const json = await fetchJson(url, retries, timeoutMs)
+    const klines = json?.data?.klines ?? []
+    if (!klines.length) throw new Error('empty history')
+    const map = new Map()
+    for (const line of klines) {
+      if (!line) continue
+      const parts = line.split(',')
+      // 字段顺序（东方财富 fflow daykline）：日期,主力(f52),小单(f53),中单(f54),大单(f55),超大单(f56),主力净比,...
+      map.set(parts[0], {
+        date: parts[0],
+        mainNet: Number(parts[1] ?? 0),
+        smallNet: Number(parts[2] ?? 0),
+        superLargeNet: Number(parts[5] ?? 0),
+      })
+    }
+    const sorted = [...map.keys()].sort()
+    const latestDate = sorted.length ? sorted[sorted.length - 1] : ''
+    // 按日期找上一交易日，跳过周末和休市日
+    const [today, yesterday] = recentDates(2)
+    const findPrev = (dateStr) => {
+      if (map.has(dateStr)) return map.get(dateStr)
+      const prev = sorted.slice().reverse().find((k) => k < dateStr)
+      return prev ? map.get(prev) : null
+    }
+    const result = {
+      latestDate,
+      today: map.has(today) ? map.get(today) : null,
+      yesterday: findPrev(yesterday),
+    }
+    // 成功则更新缓存，供后续失败时回退
+    historyCache.set(secid, result)
+    return result
+  } catch {
+    // push2his 接口不稳定时，回退到最近一次成功的历史数据
+    return historyCache.get(secid) ?? { latestDate: '', today: null, yesterday: null }
   }
 }
 
@@ -317,11 +329,16 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
   ).catch(() => amountIndices.map(() => ({ yesterday: null })))
   const [todayListRaw, historyList, amountRealtime, amountTrendList] = await Promise.all([
     safe(fetchRealtime({ retries, timeoutMs }), []),
-    safe(
-      Promise.all(
-        INDICES.map((idx) => fetchHistory(idx.secid, { retries, timeoutMs })),
+    // 每个指数的历史数据独立降级：fetchHistory 内部已有缓存回退，
+    // 再用 allSettled 确保单个指数异常不影响其他指数
+    Promise.allSettled(
+      INDICES.map((idx) => fetchHistory(idx.secid, { retries, timeoutMs })),
+    ).then((results) =>
+      results.map((r) =>
+        r.status === 'fulfilled'
+          ? r.value
+          : { latestDate: '', today: null, yesterday: null },
       ),
-      INDICES.map(() => ({ latestDate: '', yesterday: null })),
     ),
     safe(fetchAmountRealtime({ timeoutMs }), { sh: 0, sz: 0 }),
     safe(
