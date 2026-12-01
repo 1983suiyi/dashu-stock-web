@@ -26,6 +26,7 @@ import { IndustryCycleChart } from './components/IndustryCycleChart'
 import { StockValuationChart } from './components/StockValuationChart'
 import { BullBearSection } from './components/BullBearSection'
 import { CandlestickChart } from './components/CandlestickChart'
+import { CapitalFlowLineChart } from './components/CapitalFlowLineChart'
 import { UserMenu } from './auth/UserMenu'
 import { useSession } from './auth/session'
 import { syncSave } from './auth/sync'
@@ -686,11 +687,19 @@ type CapitalFlowItem = {
   amount: number
 }
 
+type CapitalFlowSeriesPoint = {
+  date: string
+  mainNet: number
+  superLargeNet: number
+  smallNet: number
+}
+
 type CapitalFlowIndex = {
   code: string
   name: string
   today: CapitalFlowItem | null
   yesterday: (CapitalFlowItem & { date: string }) | null
+  series?: CapitalFlowSeriesPoint[]
 }
 
 type CapitalFlowTotal = {
@@ -3069,15 +3078,15 @@ function App() {
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(4, 1fr)',
+                gridTemplateColumns: 'repeat(2, 1fr)',
                 gap: '12px',
               }}
             >
             {capitalFlow.indices.map((idx) => {
-              const dims: { label: string; today: number | null; yest: number | null }[] = [
-                { label: '主力净流入', today: idx.today?.mainNet ?? null, yest: idx.yesterday?.mainNet ?? null },
-                { label: '超大单', today: idx.today?.superLargeNet ?? null, yest: idx.yesterday?.superLargeNet ?? null },
-                { label: '小单(散户)', today: idx.today?.smallNet ?? null, yest: idx.yesterday?.smallNet ?? null },
+              const dims: { label: string; today: number | null }[] = [
+                { label: '主力', today: idx.today?.mainNet ?? null },
+                { label: '超大单', today: idx.today?.superLargeNet ?? null },
+                { label: '小单', today: idx.today?.smallNet ?? null },
               ]
               return (
                 <div
@@ -3089,55 +3098,33 @@ function App() {
                     border: '1px solid rgba(255,255,255,0.08)',
                   }}
                 >
-                  <div style={{ fontWeight: 600, marginBottom: '8px', fontSize: '14px' }}>
-                    {idx.name}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '8px' }}>
+                    <div style={{ fontWeight: 600, fontSize: '14px' }}>
+                      {idx.name}
+                    </div>
+                    <div style={{ display: 'flex', gap: '10px', fontSize: '11px' }}>
+                      {dims.map((d) => {
+                        const todayYi = d.today !== null ? d.today / 1e8 : null
+                        const color =
+                          todayYi !== null
+                            ? todayYi > 0
+                              ? '#ef4444'
+                              : todayYi < 0
+                                ? '#22c55e'
+                                : 'inherit'
+                            : 'inherit'
+                        return (
+                          <span key={d.label} style={{ opacity: 0.85 }}>
+                            {d.label}{' '}
+                            <span style={{ color, fontWeight: 600 }}>
+                              {todayYi !== null ? `${todayYi > 0 ? '+' : ''}${todayYi.toFixed(1)}亿` : '—'}
+                            </span>
+                          </span>
+                        )
+                      })}
+                    </div>
                   </div>
-                  {dims.map((d) => {
-                    const todayYi = d.today !== null ? d.today / 1e8 : null
-                    const yestYi = d.yest !== null ? d.yest / 1e8 : null
-                    const diff =
-                      todayYi !== null && yestYi !== null ? todayYi - yestYi : null
-                    const todayColor =
-                      todayYi !== null
-                        ? todayYi > 0
-                          ? '#ef4444'
-                          : todayYi < 0
-                            ? '#22c55e'
-                            : 'inherit'
-                        : 'inherit'
-                    const diffColor =
-                      diff !== null
-                        ? diff > 0
-                          ? '#ef4444'
-                          : diff < 0
-                            ? '#22c55e'
-                            : 'inherit'
-                        : 'inherit'
-                    return (
-                      <div
-                        key={d.label}
-                        style={{
-                          marginBottom: '6px',
-                          fontSize: '12px',
-                          lineHeight: '1.5',
-                        }}
-                      >
-                        <div style={{ opacity: 0.7 }}>{d.label}</div>
-                        <div style={{ color: todayColor, fontWeight: 500 }}>
-                          {todayYi !== null
-                            ? `${todayYi > 0 ? '+' : ''}${todayYi.toFixed(2)}亿`
-                            : '—'}
-                        </div>
-                        {diff !== null && (
-                          <div style={{ color: diffColor, fontSize: '11px' }}>
-                            {diff > 0 ? '↑' : diff < 0 ? '↓' : '→'}{' '}
-                            {Math.abs(diff).toFixed(2)}亿
-                            {idx.yesterday ? `（昨${idx.yesterday.date.slice(5)}）` : ''}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
+                  <CapitalFlowLineChart series={idx.series ?? []} height={170} />
                 </div>
               )
             })}

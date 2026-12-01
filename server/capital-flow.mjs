@@ -244,10 +244,13 @@ const fetchAmountHistory = async (secid, { retries = 8, timeoutMs } = {}) => {
  * 历史资金流：取最近 8 个交易日，按日期匹配上一交易日。
  * 最新日期用于判断今日是否交易日，避免额外请求。
  */
+/** 资金流历史天数：用于曲线图展示近 N 个交易日 */
+const FLOW_HISTORY_LIMIT = 30
+
 const fetchHistory = async (secid, { retries = 6, timeoutMs } = {}) => {
   const url =
     'https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get' +
-    '?lmt=8&klt=101&fields1=f1,f2,f3,f7' +
+    `?lmt=${FLOW_HISTORY_LIMIT}&klt=101&fields1=f1,f2,f3,f7` +
     '&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65' +
     `&secid=${secid}`
   try {
@@ -275,17 +278,26 @@ const fetchHistory = async (secid, { retries = 6, timeoutMs } = {}) => {
       const prev = sorted.slice().reverse().find((k) => k < dateStr)
       return prev ? map.get(prev) : null
     }
+    // 完整历史序列（按日期升序），供前端绘制资金流曲线图
+    const series = sorted.map((date) => map.get(date))
     const result = {
       latestDate,
       today: map.has(today) ? map.get(today) : null,
       yesterday: findPrev(yesterday),
+      series,
     }
     // 成功则更新缓存，供后续失败时回退
     historyCache.set(secid, result)
     return result
   } catch {
-    // push2his 接口不稳定时，回退到最近一次成功的历史数据
-    return historyCache.get(secid) ?? { latestDate: '', today: null, yesterday: null }
+    // push2his 接口不稳定时，回退到最近一次成功的历史数据；
+    // 旧缓存可能不含 series 字段，补齐为空数组以保证前端兼容。
+    const cached = historyCache.get(secid)
+    if (cached) {
+      if (!Array.isArray(cached.series)) cached.series = []
+      return cached
+    }
+    return { latestDate: '', today: null, yesterday: null, series: [] }
   }
 }
 
@@ -337,7 +349,7 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
       results.map((r) =>
         r.status === 'fulfilled'
           ? r.value
-          : { latestDate: '', today: null, yesterday: null },
+          : { latestDate: '', today: null, yesterday: null, series: [] },
       ),
     ),
     safe(fetchAmountRealtime({ timeoutMs }), { sh: 0, sz: 0 }),
@@ -395,6 +407,8 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
           smallNet: yesterdayList[i].smallNet,
         }
       : null,
+    // 近 N 个交易日资金流序列，供前端绘制曲线图
+    series: Array.isArray(historyList[i]?.series) ? historyList[i].series : [],
   }))
 
   // 全市场合计 = 上证指数 + 深证成指（沪市全A股 + 深市全A股）。

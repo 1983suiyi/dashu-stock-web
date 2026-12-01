@@ -27,7 +27,7 @@ const EMPTY_INDICES = [
   ['399001', '深证成指'],
   ['399006', '创业板指'],
   ['000300', '沪深300'],
-].map(([code, name]) => ({ code, name, today: null, yesterday: null }))
+].map(([code, name]) => ({ code, name, today: null, yesterday: null, series: [] }))
 
 let schedulerStarted = false
 let schedulerTimer = null

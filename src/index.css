@@ -2191,6 +2191,11 @@ button:disabled {
   stroke-width: 1;
 }
 
+.candle-grid.zero-line {
+  stroke: rgba(143, 170, 220, 0.45);
+  stroke-dasharray: 4 3;
+}
+
 .candle-axis {
   fill: #7f95b5;
   font-size: 10px;
