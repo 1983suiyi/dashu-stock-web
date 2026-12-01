@@ -14,6 +14,7 @@ import {
   fetchKlines,
   toSymbol,
 } from './lib/kline'
+import { fetchIndexHistory } from './lib/market-cycle'
 import {
   CYCLICAL_STRONG_THRESHOLD,
   classifyCyclical,
@@ -24,6 +25,7 @@ import {
 import { IndustryCycleChart } from './components/IndustryCycleChart'
 import { StockValuationChart } from './components/StockValuationChart'
 import { BullBearSection } from './components/BullBearSection'
+import { CandlestickChart } from './components/CandlestickChart'
 import { UserMenu } from './auth/UserMenu'
 import { useSession } from './auth/session'
 import { syncSave } from './auth/sync'
@@ -69,6 +71,7 @@ import type {
   StockRecord,
   StockValuationResponse,
   StrategyConfig,
+  Candle,
 } from './types'
 import type { CyclicalityScore } from './lib/cycle'
 
@@ -665,6 +668,16 @@ const INDEX_REFRESH_INTERVAL_MS = 60_000
 /** 资金流向刷新间隔（秒） */
 const CAPITAL_FLOW_REFRESH_MS = 30_000
 
+/** 资金流向指数 code → 腾讯行情 symbol（用于拉取 K 线） */
+const INDEX_CODE_TO_SYMBOL: Record<string, string> = {
+  '000001': 'sh000001',
+  '399001': 'sz399001',
+  '399006': 'sz399006',
+  '000300': 'sh000300',
+}
+/** K 线默认展示近 N 个交易日 */
+const KLINE_DISPLAY_DAYS = 60
+
 type CapitalFlowItem = {
   mainNet: number
   superLargeNet: number
@@ -969,6 +982,10 @@ function App() {
   const indexRefreshInFlightRef = useRef(false)
   const [capitalFlow, setCapitalFlow] = useState<CapitalFlowPayload | null>(null)
   const [capitalFlowUpdatedAt, setCapitalFlowUpdatedAt] = useState<Date | null>(null)
+  // 资金流向页 K 线图：按 symbol 缓存最近一段日线，支持指数切换
+  const [indexKlineMap, setIndexKlineMap] = useState<Record<string, Candle[]>>({})
+  const [activeKlineSymbol, setActiveKlineSymbol] = useState<string>(INDEX_CODE_TO_SYMBOL['000001'])
+  const [klineLoading, setKlineLoading] = useState(false)
   // 个股资金流：按分组管理自选股，仅当前分组中的股票会被查询
   const [watchGroups, setWatchGroups] = useState<WatchGroup[]>(() => loadWatchGroups())
   const [watchGroupDeviceId] = useState(() => loadWatchGroupDeviceId())
@@ -1855,6 +1872,29 @@ function App() {
     const timer = window.setInterval(refresh, CAPITAL_FLOW_REFRESH_MS)
     return () => window.clearInterval(timer)
   }, [activeView])
+
+  // 资金流向页 K 线：进入「实时行情」页或切换指数时，按需拉取对应指数近一年日线（取最近 60 根展示）
+  useEffect(() => {
+    if (activeView !== 'realtime') return
+    if (indexKlineMap[activeKlineSymbol]) return
+    let cancelled = false
+    setKlineLoading(true)
+    fetchIndexHistory(activeKlineSymbol, 1)
+      .then((payload) => {
+        if (cancelled) return
+        const candles = (payload.candles ?? []).slice(-KLINE_DISPLAY_DAYS)
+        setIndexKlineMap((prev) => ({ ...prev, [activeKlineSymbol]: candles }))
+      })
+      .catch(() => {
+        // 静默失败，K 线缺失不影响资金流展示
+      })
+      .finally(() => {
+        if (!cancelled) setKlineLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeView, activeKlineSymbol, indexKlineMap])
 
   // 自选分组持久化：写本地 + 异步同步云端（多设备共享）
   useEffect(() => {
@@ -2960,6 +3000,71 @@ function App() {
                 </div>
               )
             })()}
+
+            {/* 指数 K 线图：支持切换查看各指数近 60 日走势 + 成交量 */}
+            <div
+              style={{
+                background: 'rgba(255,255,255,0.03)',
+                border: '1px solid rgba(255,255,255,0.08)',
+                borderRadius: '10px',
+                padding: '14px 16px',
+                marginBottom: '12px',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: '10px',
+                  flexWrap: 'wrap',
+                  gap: '8px',
+                }}
+              >
+                <div style={{ fontWeight: 700, fontSize: '15px', color: '#93c5fd' }}>
+                  指数 K 线走势
+                  <span style={{ fontWeight: 400, fontSize: '12px', opacity: 0.6, marginLeft: '8px' }}>
+                    近 {KLINE_DISPLAY_DAYS} 个交易日 · 红涨绿跌
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                  {capitalFlow.indices.map((idx) => {
+                    const symbol = INDEX_CODE_TO_SYMBOL[idx.code]
+                    if (!symbol) return null
+                    const active = symbol === activeKlineSymbol
+                    return (
+                      <button
+                        key={idx.code}
+                        type="button"
+                        onClick={() => setActiveKlineSymbol(symbol)}
+                        style={{
+                          padding: '4px 12px',
+                          fontSize: '12px',
+                          borderRadius: '6px',
+                          border: active ? '1px solid #60a5fa' : '1px solid rgba(255,255,255,0.15)',
+                          background: active ? 'rgba(59,130,246,0.18)' : 'rgba(255,255,255,0.04)',
+                          color: active ? '#bfdbfe' : 'inherit',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {idx.name}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+              {klineLoading && !indexKlineMap[activeKlineSymbol] ? (
+                <p className="muted" style={{ margin: '12px 0' }}>正在加载 K 线数据…</p>
+              ) : indexKlineMap[activeKlineSymbol]?.length ? (
+                <CandlestickChart
+                  candles={indexKlineMap[activeKlineSymbol]}
+                  showVolume
+                  height={260}
+                />
+              ) : (
+                <p className="muted" style={{ margin: '12px 0' }}>暂无 K 线数据。</p>
+              )}
+            </div>
 
             <div
               style={{
