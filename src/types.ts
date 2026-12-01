@@ -19,8 +19,10 @@ export type StockRecord = {
   dividendYield: number | null
   /** 商誉占净资产(%)：取最新报告期，缺失时按 0 处理 */
   goodwillRatio: number | null
-  /** 股权质押比例(%)：取最新交易日，缺失时按 0 处理 */
+  /** 股权质押比例(%)：CSDC 最新报告期，已解押(数据过期)的按 0 处理 */
   pledgeRatio: number | null
+  /** 股权质押数据对应报告日(YYYY-MM-DD)，用于提示数据时效性 */
+  pledgeDate?: string | null
   /** 经营活动现金流净额（元）：取最新报告期，负值代表经营失血 */
   operatingCashFlow: number | null
   /** 归母净利润（元）：取最新报告期，与经营现金流一起算「现金含量」 */

@@ -37,7 +37,7 @@ type QueryParams = {
 }
 
 const appendCodeFilter = (filter: string | undefined, code?: string) =>
-  code ? `${filter ?? ''}(SECURITY_CODE='${code}')` : filter
+  code ? `${filter ?? ''}(SECURITY_CODE="${code}")` : filter
 
 const queryPage = async (
   params: QueryParams,
@@ -235,21 +235,53 @@ const fetchGoodwillRatios = async (code?: string): Promise<Map<string, number>> 
   return ratios
 }
 
-/** 最新报告期股权质押比例(%)。页面对应数据中心「股权质押」最新统计表。 */
-const fetchPledgeRatios = async (code?: string): Promise<Map<string, number>> => {
+/**
+ * 最新报告期股权质押比例(%)与数据日期。
+ *
+ * 数据源：东方财富「股权质押」最新统计表 RPT_CSDC_LIST_NEWEST，
+ * 原始口径为中国结算(CSDC)周报的「全部股东质押股数合计 / 总股本」。
+ *
+ * 注意：CSDC 周报只收录仍有未解押质押的证券。某只股票全部解押后便不再出现在
+ * 后续周报中，NEWEST 表会保留解押前最后一期数据（可能是数年前的旧比例）。
+ * 因此这里以全市场最新报告期为基准，凡 TRADE_DATE 落后超过 14 天的，
+ * 判定为已无当前质押，比例置 0，同时保留原始日期供 UI 展示。
+ */
+const fetchPledgeRatios = async (
+  code?: string,
+): Promise<Map<string, { ratio: number; tradeDate: string }>> => {
+  // 全市场最新一期 CSDC 报告日：单股查询时结果集只有该股票自己，
+  // 必须单独查全表最新日期，否则已解押股票的旧数据永远不会被判过期。
+  const latestPage = await queryPage({
+    reportName: 'RPT_CSDC_LIST_NEWEST',
+    pageNumber: 1,
+    pageSize: 1,
+    sortColumns: 'TRADE_DATE',
+    sortTypes: -1,
+  })
+  const latestDate = toText(latestPage.rows[0]?.TRADE_DATE).slice(0, 10)
+  const cutoff = latestDate
+    ? new Date(latestDate).getTime() - 14 * 24 * 60 * 60 * 1000
+    : 0
+
   const rows = await queryAll({
     reportName: 'RPT_CSDC_LIST_NEWEST',
     sortColumns: 'SECURITY_CODE',
     sortTypes: 1,
-    filter: code ? `(SECURITY_CODE='${code}')` : undefined,
+    filter: code ? `(SECURITY_CODE="${code}")` : undefined,
   })
 
-  const ratios = new Map<string, number>()
+  const ratios = new Map<string, { ratio: number; tradeDate: string }>()
   for (const row of rows) {
     const code = toText(row.SECURITY_CODE)
     const ratio = toNumber(row.PLEDGE_RATIO)
     if (!code || ratio === null) continue
-    ratios.set(code, Number(ratio.toFixed(2)))
+    const tradeDate = toText(row.TRADE_DATE).slice(0, 10)
+    const stale =
+      cutoff > 0 && tradeDate && new Date(tradeDate).getTime() < cutoff
+    ratios.set(code, {
+      ratio: stale ? 0 : Number(ratio.toFixed(2)),
+      tradeDate,
+    })
   }
   return ratios
 }
@@ -291,7 +323,7 @@ const toStockRecord = (
     roe: number | null
     dividendPerShare?: number
     goodwillRatio?: number
-    pledgeRatio?: number
+    pledge?: { ratio: number; tradeDate: string }
     operatingCashFlow?: number | null
     parentNetProfit?: number | null
   },
@@ -323,7 +355,8 @@ const toStockRecord = (
     marketCap: toNumber(row.TOTAL_MARKET_CAP),
     dividendYield: dividendYieldOf(extras.dividendPerShare, price),
     goodwillRatio: extras.goodwillRatio ?? 0,
-    pledgeRatio: extras.pledgeRatio ?? 0,
+    pledgeRatio: extras.pledge?.ratio ?? 0,
+    pledgeDate: extras.pledge?.tradeDate,
     operatingCashFlow: extras.operatingCashFlow ?? null,
     parentNetProfit: extras.parentNetProfit ?? null,
     highPrice1y: null,
@@ -412,7 +445,7 @@ export const fetchRealMarketData = async (
       debtRatio: debtByCode.get(code) ?? null,
       dividendPerShare: dividendPerShare.get(code),
       goodwillRatio: goodwillRatios.get(code) ?? 0,
-      pledgeRatio: pledgeRatios.get(code) ?? 0,
+      pledge: pledgeRatios.get(code),
       operatingCashFlow: operatingCashFlows.get(code),
       parentNetProfit: profitByCode.get(code) ?? null,
     })
@@ -446,7 +479,7 @@ export const fetchStockByCode = async (
     reportName: 'RPT_VALUEANALYSIS_DET',
     sortColumns: 'SECURITY_CODE',
     sortTypes: 1,
-    filter: `(TRADE_DATE='${tradeDate}')(SECURITY_CODE='${code}')`,
+    filter: `(TRADE_DATE='${tradeDate}')(SECURITY_CODE="${code}")`,
   })
   const valuationRow = valuationRows[0]
   if (!valuationRow) return null
@@ -469,13 +502,13 @@ export const fetchStockByCode = async (
       reportName: 'RPT_DMSK_FN_BALANCE',
       sortColumns: 'SECURITY_CODE',
       sortTypes: 1,
-      filter: `(REPORT_DATE='${balanceDate}')(SECURITY_CODE='${code}')`,
+      filter: `(REPORT_DATE='${balanceDate}')(SECURITY_CODE="${code}")`,
     }),
     queryAll({
       reportName: 'RPT_LICO_FN_CPD',
       sortColumns: 'SECURITY_CODE',
       sortTypes: 1,
-      filter: `(REPORTDATE='${profitDate}')(SECURITY_CODE='${code}')`,
+      filter: `(REPORTDATE='${profitDate}')(SECURITY_CODE="${code}")`,
     }),
     fetchDividendPerShare(code),
     fetchGoodwillRatios(code),
@@ -488,7 +521,7 @@ export const fetchStockByCode = async (
     roe: toNumber(profitRows[0]?.WEIGHTAVG_ROE),
     dividendPerShare: dividendPerShare.get(code),
     goodwillRatio: goodwillRatios.get(code) ?? 0,
-    pledgeRatio: pledgeRatios.get(code) ?? 0,
+    pledge: pledgeRatios.get(code),
     operatingCashFlow: operatingCashFlows.get(code),
     parentNetProfit: toNumber(profitRows[0]?.PARENT_NETPROFIT),
   })

@@ -542,11 +542,14 @@ const getRiskItems = (stock: ScoredStock): RiskItem[] => {
 
   // 3. 股权质押比例
   if (stock.pledgeRatio !== null) {
+    const dateNote = stock.pledgeDate
+      ? `，数据日期 ${stock.pledgeDate}`
+      : ''
     items.push({
       key: 'pledge',
       label: '股权质押比例',
       value: `${stock.pledgeRatio.toFixed(1)}%`,
-      detail: `全部股东质押合计 / 总股本，阈值 ${MAX_PLEDGE_RATIO}%`,
+      detail: `全部股东质押合计 / 总股本，阈值 ${MAX_PLEDGE_RATIO}%${dateNote}`,
       triggered: stock.pledgeRatio >= MAX_PLEDGE_RATIO,
     })
   } else {
