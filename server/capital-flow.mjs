@@ -23,6 +23,14 @@ const INDICES = [
   { secid: '1.000300', code: '000300', name: '沪深300' },
 ]
 
+/** 上游单次请求超时（毫秒） */
+const UPSTREAM_TIMEOUT_MS = 3_000
+/** 单个上游逻辑请求的总预算（含重试与退避），避免上游故障时退避累积到数十秒 */
+const UPSTREAM_BUDGET_MS = 3_500
+/** 重试退避：基数 × 尝试次数，封顶 1.5s */
+const RETRY_BACKOFF_BASE_MS = 300
+const RETRY_BACKOFF_MAX_MS = 1_000
+
 const CACHE_TTL_MS = 30_000
 let cache = null
 let capitalFlowInFlight = null
@@ -36,8 +44,17 @@ const MAX_STOCK_QUERY = 50
 const stockSearchCache = new Map()
 const directionInFlight = new Map()
 
-const fetchJson = async (url, retries = 2, timeoutMs = 8_000) => {
+const fetchJson = async (
+  url,
+  retries = 2,
+  timeoutMs = UPSTREAM_TIMEOUT_MS,
+  budgetMs = UPSTREAM_BUDGET_MS,
+) => {
+  // 总预算：无论重试多少次，整个逻辑请求的耗时都不超过 budgetMs，避免上游故障时长时间挂起
+  const deadline = Date.now() + budgetMs
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error(`上游请求超出总预算 ${budgetMs}ms`)
     try {
       return await new Promise((resolve, reject) => {
         const request = https.get(
@@ -59,20 +76,23 @@ const fetchJson = async (url, retries = 2, timeoutMs = 8_000) => {
               }
             })
           })
-        request.setTimeout(timeoutMs, () =>
+        request.setTimeout(Math.min(timeoutMs, remaining), () =>
           request.destroy(new Error(`上游请求超过 ${timeoutMs}ms`)),
         )
         request.on('error', reject)
       })
     } catch (err) {
       if (attempt === retries) throw err
-      await new Promise((r) => setTimeout(r, 800 * (attempt + 1)))
+      const backoff = Math.min(RETRY_BACKOFF_BASE_MS * (attempt + 1), RETRY_BACKOFF_MAX_MS)
+      const wait = Math.min(backoff, deadline - Date.now())
+      if (wait <= 0) throw err
+      await new Promise((r) => setTimeout(r, wait))
     }
   }
 }
 
 /** 实时资金流：一次请求拉 4 个指数（东方财富） */
-const fetchRealtime = async ({ retries = 4, timeoutMs } = {}) => {
+const fetchRealtime = async ({ retries = 2, timeoutMs } = {}) => {
   const secids = INDICES.map((i) => i.secid).join(',')
   const url =
     'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2' +
@@ -286,33 +306,34 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
     }
   }
   const amountIndices = INDICES.slice(0, 2)
-  const [todayListRaw, historyList, amountRealtime, amountTrendList, amountHistoryList] =
-    await Promise.all([
-      safe(fetchRealtime({ retries, timeoutMs }), []),
-      safe(
-        Promise.all(
-          INDICES.map((idx) => fetchHistory(idx.secid, { retries, timeoutMs })),
-        ),
-        INDICES.map(() => ({ latestDate: '', yesterday: null })),
+  // fetchAmountHistory 是分时成交额的降级方案，单独加 1s 短超时，不阻塞主请求
+  const amountHistoryPromise = Promise.all(
+    amountIndices.map((idx) =>
+      Promise.race([
+        fetchAmountHistory(idx.secid, { retries: 1, timeoutMs: 1_000 }),
+        new Promise((resolve) => setTimeout(() => resolve({ yesterday: null }), 1_000)),
+      ]),
+    ),
+  ).catch(() => amountIndices.map(() => ({ yesterday: null })))
+  const [todayListRaw, historyList, amountRealtime, amountTrendList] = await Promise.all([
+    safe(fetchRealtime({ retries, timeoutMs }), []),
+    safe(
+      Promise.all(
+        INDICES.map((idx) => fetchHistory(idx.secid, { retries, timeoutMs })),
       ),
-      safe(fetchAmountRealtime({ timeoutMs }), { sh: 0, sz: 0 }),
-      safe(
-        Promise.all(
-          amountIndices.map((idx) =>
-            fetchAmountTrend(idx.secid, { retries, timeoutMs }),
-          ),
+      INDICES.map(() => ({ latestDate: '', yesterday: null })),
+    ),
+    safe(fetchAmountRealtime({ timeoutMs }), { sh: 0, sz: 0 }),
+    safe(
+      Promise.all(
+        amountIndices.map((idx) =>
+          fetchAmountTrend(idx.secid, { retries, timeoutMs }),
         ),
-        amountIndices.map(() => null),
       ),
-      safe(
-        Promise.all(
-          amountIndices.map((idx) =>
-            fetchAmountHistory(idx.secid, { retries, timeoutMs }),
-          ),
-        ),
-        amountIndices.map(() => ({ yesterday: null })),
-      ),
-    ])
+      amountIndices.map(() => null),
+    ),
+  ])
+  const amountHistoryList = await amountHistoryPromise
 
   // 判断今日是否交易日：优先用历史最新日期；若历史接口失败但实时有数据，也视为交易日
   const tradingDay =
