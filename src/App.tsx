@@ -694,12 +694,20 @@ type CapitalFlowSeriesPoint = {
   smallNet: number
 }
 
+type IntradayFlowPoint = {
+  time: string
+  mainNet: number
+  superLargeNet: number
+  smallNet: number
+}
+
 type CapitalFlowIndex = {
   code: string
   name: string
   today: CapitalFlowItem | null
   yesterday: (CapitalFlowItem & { date: string }) | null
   series?: CapitalFlowSeriesPoint[]
+  intradaySeries?: IntradayFlowPoint[]
 }
 
 type CapitalFlowTotal = {
@@ -3124,7 +3132,11 @@ function App() {
                       })}
                     </div>
                   </div>
-                  <CapitalFlowLineChart series={idx.series ?? []} height={170} />
+                  <CapitalFlowLineChart
+                    series={idx.series ?? []}
+                    intradaySeries={idx.intradaySeries ?? []}
+                    height={170}
+                  />
                 </div>
               )
             })}

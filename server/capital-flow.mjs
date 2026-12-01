@@ -36,7 +36,12 @@ let cache = null
 let capitalFlowInFlight = null
 
 /** 历史资金流缓存：push2his 接口不稳定，失败时回退到最近一次成功结果，避免"与昨日对比"消失 */
-const historyCache = new Map() // secid -> { latestDate, today, yesterday }
+const historyCache = new Map() // secid -> { latestDate, today, yesterday, series }
+
+/** 分时资金流缓存：仅缓存当日数据，下一个交易日自动失效 */
+const intradayCache = new Map() // secid -> { date, series }
+/** 分时资金流聚合粒度（分钟） */
+const INTRADAY_AGGREGATE_MINUTES = 5
 
 /** 个股资金流缓存：按查询的股票组合缓存，TTL 与大盘一致 */
 const stockCache = new Map()
@@ -302,6 +307,59 @@ const fetchHistory = async (secid, { retries = 6, timeoutMs } = {}) => {
 }
 
 /**
+ * 分时资金流：取当日 1 分钟级累计净流入，聚合为 5 分钟粒度。
+ * 资金流为累计值（从开盘到当前时刻），5 分钟聚合取每 5 分钟末的累计值。
+ */
+const fetchIntradayFlow = async (secid, { retries = 4, timeoutMs } = {}) => {
+  const todayStr = new Date().toISOString().slice(0, 10)
+  // 缓存命中且为当日数据则直接返回
+  const cached = intradayCache.get(secid)
+  if (cached && cached.date === todayStr) return cached.series
+
+  const url =
+    'https://push2.eastmoney.com/api/qt/stock/fflow/kline/get' +
+    '?klt=1&lmt=240&fields1=f1,f2,f3,f7' +
+    '&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65' +
+    `&secid=${secid}`
+  try {
+    const json = await fetchJson(url, retries, timeoutMs)
+    const klines = json?.data?.klines ?? []
+    if (!klines.length) return []
+
+    // 解析 1 分钟数据，按 5 分钟聚合（取每 5 分钟末的累计值）
+    const buckets = new Map() // "HH:MM" -> { time, mainNet, smallNet, superLargeNet }
+    for (const line of klines) {
+      if (!line) continue
+      const parts = line.split(',')
+      // "2026-12-01 09:31" -> time = "09:31"
+      const datetime = parts[0] ?? ''
+      const time = datetime.slice(11, 16) // HH:MM
+      if (!time) continue
+      const [hh, mm] = time.split(':').map(Number)
+      // 向下取整到 5 分钟边界：09:31 -> 09:30, 09:35 -> 09:35
+      const bucketMm = Math.floor(mm / INTRADAY_AGGREGATE_MINUTES) * INTRADAY_AGGREGATE_MINUTES
+      const bucketKey = `${String(hh).padStart(2, '0')}:${String(bucketMm).padStart(2, '0')}`
+      const point = {
+        time: bucketKey,
+        mainNet: Number(parts[1] ?? 0),
+        smallNet: Number(parts[2] ?? 0),
+        superLargeNet: Number(parts[5] ?? 0),
+      }
+      // 同一 5 分钟桶内，取最后一条（即最新累计值）
+      buckets.set(bucketKey, point)
+    }
+    // 按时间升序排列
+    const series = [...buckets.values()].sort((a, b) => a.time.localeCompare(b.time))
+    intradayCache.set(secid, { date: todayStr, series })
+    return series
+  } catch {
+    // 失败时返回缓存（若为当日），否则空数组
+    if (cached && cached.date === todayStr) return cached.series
+    return []
+  }
+}
+
+/**
  * 判断今日是否交易日（周末直接 false；否则用历史最新日期判断）。
  */
 const isTodayTradingDay = (latestDate) => {
@@ -339,7 +397,7 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
       ]),
     ),
   ).catch(() => amountIndices.map(() => ({ yesterday: null })))
-  const [todayListRaw, historyList, amountRealtime, amountTrendList] = await Promise.all([
+  const [todayListRaw, historyList, amountRealtime, amountTrendList, intradayList] = await Promise.all([
     safe(fetchRealtime({ retries, timeoutMs }), []),
     // 每个指数的历史数据独立降级：fetchHistory 内部已有缓存回退，
     // 再用 allSettled 确保单个指数异常不影响其他指数
@@ -361,6 +419,10 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
       ),
       amountIndices.map(() => null),
     ),
+    // 分时资金流（5 分钟粒度）：独立降级，单个失败不影响其他
+    Promise.allSettled(
+      INDICES.map((idx) => fetchIntradayFlow(idx.secid, { retries, timeoutMs })),
+    ).then((results) => results.map((r) => (r.status === 'fulfilled' ? r.value : []))),
   ])
   const amountHistoryList = await amountHistoryPromise
 
@@ -409,6 +471,8 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
       : null,
     // 近 N 个交易日资金流序列，供前端绘制曲线图
     series: Array.isArray(historyList[i]?.series) ? historyList[i].series : [],
+    // 当日 5 分钟级资金流序列，供前端绘制分时图
+    intradaySeries: Array.isArray(intradayList[i]) ? intradayList[i] : [],
   }))
 
   // 全市场合计 = 上证指数 + 深证成指（沪市全A股 + 深市全A股）。
