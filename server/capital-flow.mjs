@@ -364,13 +364,16 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
 
   const trendToday = amountTrendList.reduce((s, t) => s + (t?.todayAmount || 0), 0)
   const trendYesterday = amountTrendList.reduce((s, t) => s + (t?.yesterdayAmount || 0), 0)
-  const todayAmount = trendToday > 0 ? trendToday : amountRealtime.sh + amountRealtime.sz
-  const yesterdayAmount =
-    trendYesterday > 0
-      ? trendYesterday
-      : (amountYesterdayList[0]?.amount != null && amountYesterdayList[1]?.amount != null)
-        ? Number(amountYesterdayList[0].amount) + Number(amountYesterdayList[1].amount)
-        : null
+  // 成交额优先使用腾讯实时接口（稳定、口径为沪深全市场），
+  // push2his 分时接口不稳定且深证成指仅含成分股，作为降级方案。
+  const realtimeAmount = amountRealtime.sh + amountRealtime.sz
+  const todayAmount = realtimeAmount > 0 ? realtimeAmount : trendToday
+  // 昨日成交额优先用日K线全天口径，其次才用分时同时段对比。
+  const historyYesterdayAmount =
+    amountYesterdayList[0]?.amount != null && amountYesterdayList[1]?.amount != null
+      ? Number(amountYesterdayList[0].amount) + Number(amountYesterdayList[1].amount)
+      : null
+  const yesterdayAmount = historyYesterdayAmount ?? (trendYesterday > 0 ? trendYesterday : null)
 
   const todayFlowList = todayListRaw.map((t, i) => t || todayHistoryList[i] || null)
 
@@ -406,11 +409,10 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
     return list.reduce((s, i) => s + Number(i[field]), 0)
   }
   const sumCombined = (list) => {
-    if (list.some((i) => !i || i.mainNet == null || i.superLargeNet == null || i.smallNet == null)) return null
-    return list.reduce(
-      (s, i) => s + Number(i.mainNet) + Number(i.superLargeNet) + Number(i.smallNet),
-      0,
-    )
+    // 合计净流入 = 主力 + 散户（小单）。
+    // 注意：主力 = 超大单 + 大单，因此不能再把超大单加进去，否则重复计算。
+    if (list.some((i) => !i || i.mainNet == null || i.smallNet == null)) return null
+    return list.reduce((s, i) => s + Number(i.mainNet) + Number(i.smallNet), 0)
   }
   const marketTotal = {
     today: tradingDay
