@@ -27,6 +27,8 @@ export type StockRecord = {
   operatingCashFlow: number | null
   /** 归母净利润（元）：取最新报告期，与经营现金流一起算「现金含量」 */
   parentNetProfit: number | null
+  /** 扣非归母净利润（元）：取最新报告期，剔除非经常性损益后的归母净利润 */
+  deductedNetProfit: number | null
   /** 腾讯行情快照提供的近 52 周最高价 */
   highPrice1y: number | null
   /** 前复权一年内最低价，由后端 K 线代理补齐 */

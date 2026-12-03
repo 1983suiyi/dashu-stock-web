@@ -371,6 +371,15 @@ export const startDailyMarketScheduler = ({
   }
 }
 
+/** 立即执行一次全市场拉取（忽略 runDate 检查），用于手动补数据。 */
+export const runDailyMarketNow = async () => {
+  // 先清空旧快照并把 runDate 设为过期值，确保新拉取的数据（含新增字段）能覆盖旧数据，
+  // 否则当最新交易日早于今天时，runMarketPhase 会保留旧快照。
+  updateState({ stocks: [], meta: null, runDate: '1970-01-01', status: 'waiting' })
+  const runDate = chinaDate()
+  await runMarketPhase(runDate)
+}
+
 export const getDailyMarketPayload = ({ statusOnly = false } = {}) => {
   const state = parseState(getStateRow())
   if (!state) {

@@ -252,6 +252,12 @@ export const getCapitalFlowForRequest = async ({
     return getMarketCloseSnapshot(at.getTime()) ?? emptyMarketResponse(at)
   }
   const payload = await query()
+  // 实时接口（push2.eastmoney.com）间歇性断连，若关键数据缺失则回退到最近快照
+  const hasSeries = payload.indices?.some((i) => i.series?.length > 0)
+  if (!hasSeries) {
+    const snapshot = getMarketCloseSnapshot(at.getTime())
+    if (snapshot) return snapshot
+  }
   saveLastGoodMarketFlow(payload, chinaDate(at))
   return payload
 }
@@ -545,8 +551,8 @@ export const captureClosingCapitalFlow = async ({
     try {
       marketPayload = await queryMarket({
         force: true,
-        retries: 0,
-        timeoutMs: 2_500,
+        retries: 4,
+        timeoutMs: 4_000,
       })
     } catch {
       marketPayload = null

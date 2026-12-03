@@ -14,7 +14,6 @@
  * }
  * 个股返回结构：{ stocks: [{ code, name, price, changePct, mainNet, mainPct, superLargeNet, largeNet, mediumNet, smallNet }] }
  */
-import https from 'node:https'
 
 const INDICES = [
   { secid: '1.000001', code: '000001', name: '上证指数' },
@@ -64,31 +63,17 @@ const fetchJson = async (
     const remaining = deadline - Date.now()
     if (remaining <= 0) throw new Error(`上游请求超出总预算 ${budgetMs}ms`)
     try {
-      return await new Promise((resolve, reject) => {
-        const request = https.get(
-          url,
-          {
-            headers: {
-              'User-Agent': 'Mozilla/5.0',
-              Referer: 'https://data.eastmoney.com/',
-            },
-          },
-          (res) => {
-            let data = ''
-            res.on('data', (c) => (data += c))
-            res.on('end', () => {
-              try {
-                resolve(JSON.parse(data))
-              } catch (e) {
-                reject(e)
-              }
-            })
-          })
-        request.setTimeout(Math.min(timeoutMs, remaining), () =>
-          request.destroy(new Error(`上游请求超过 ${timeoutMs}ms`)),
-        )
-        request.on('error', reject)
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, remaining))
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+          Referer: 'https://data.eastmoney.com/',
+        },
+        signal: controller.signal,
       })
+      clearTimeout(timer)
+      return await res.json()
     } catch (err) {
       if (attempt === retries) throw err
       const backoff = Math.min(RETRY_BACKOFF_BASE_MS * (attempt + 1), RETRY_BACKOFF_MAX_MS)
@@ -100,13 +85,14 @@ const fetchJson = async (
 }
 
 /** 实时资金流：一次请求拉 4 个指数（东方财富） */
-const fetchRealtime = async ({ retries = 2, timeoutMs } = {}) => {
+const fetchRealtime = async ({ retries = 6, timeoutMs = 4_000 } = {}) => {
   const secids = INDICES.map((i) => i.secid).join(',')
   const url =
     'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2' +
     `&secids=${secids}` +
     '&fields=f12,f14,f62,f66,f84'
-  const json = await fetchJson(url, retries, timeoutMs)
+  // push2 实时接口间歇性断连，给更宽松的预算支持多次重试
+  const json = await fetchJson(url, retries, timeoutMs, 15_000)
   const diff = json?.data?.diff ?? []
   const map = new Map(diff.map((d) => [d.f12, d]))
   return INDICES.map((idx) => {
@@ -126,21 +112,14 @@ const fetchRealtime = async ({ retries = 2, timeoutMs } = {}) => {
 /** 实时成交额：腾讯接口，一次拉上证+深证（稳定，不依赖东财） */
 const fetchAmountRealtime = async ({ timeoutMs = 8_000 } = {}) => {
   const url = 'https://qt.gtimg.cn/q=sh000001,sz399001'
-  const text = await new Promise((resolve, reject) => {
-    const request = https.get(
-      url,
-      { headers: { 'User-Agent': 'Mozilla/5.0' } },
-      (res) => {
-        let data = ''
-        res.on('data', (c) => (data += c))
-        res.on('end', () => resolve(data))
-      },
-    )
-    request.setTimeout(timeoutMs, () =>
-      request.destroy(new Error(`腾讯行情请求超过 ${timeoutMs}ms`)),
-    )
-    request.on('error', reject)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: controller.signal,
   })
+  clearTimeout(timer)
+  const text = await res.text()
   // 解析：v_sh000001="1~上证指数~000001~...~成交额(万元)~..."
   const result = { sh: 0, sz: 0 }
   const lines = text.split(';').filter((l) => l.trim())
@@ -252,14 +231,15 @@ const fetchAmountHistory = async (secid, { retries = 8, timeoutMs } = {}) => {
 /** 资金流历史天数：用于曲线图展示近 N 个交易日 */
 const FLOW_HISTORY_LIMIT = 30
 
-const fetchHistory = async (secid, { retries = 6, timeoutMs } = {}) => {
+const fetchHistory = async (secid, { retries = 6, timeoutMs = 4_000 } = {}) => {
   const url =
     'https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get' +
     `?lmt=${FLOW_HISTORY_LIMIT}&klt=101&fields1=f1,f2,f3,f7` +
-    '&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65' +
+    '&fields2=f51,f52,f53,f54,f55,f56' +
     `&secid=${secid}`
   try {
-    const json = await fetchJson(url, retries, timeoutMs)
+    // 历史接口不稳定且并发时易超时，给更宽松的预算
+    const json = await fetchJson(url, retries, timeoutMs, 12_000)
     const klines = json?.data?.klines ?? []
     if (!klines.length) throw new Error('empty history')
     const map = new Map()
@@ -310,7 +290,7 @@ const fetchHistory = async (secid, { retries = 6, timeoutMs } = {}) => {
  * 分时资金流：取当日 1 分钟级累计净流入，聚合为 5 分钟粒度。
  * 资金流为累计值（从开盘到当前时刻），5 分钟聚合取每 5 分钟末的累计值。
  */
-const fetchIntradayFlow = async (secid, { retries = 4, timeoutMs } = {}) => {
+const fetchIntradayFlow = async (secid, { retries = 6, timeoutMs = 4_000 } = {}) => {
   const todayStr = new Date().toISOString().slice(0, 10)
   // 缓存命中且为当日数据则直接返回
   const cached = intradayCache.get(secid)
@@ -319,10 +299,11 @@ const fetchIntradayFlow = async (secid, { retries = 4, timeoutMs } = {}) => {
   const url =
     'https://push2.eastmoney.com/api/qt/stock/fflow/kline/get' +
     '?klt=1&lmt=240&fields1=f1,f2,f3,f7' +
-    '&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65' +
+    '&fields2=f51,f52,f53,f54,f55,f56' +
     `&secid=${secid}`
   try {
-    const json = await fetchJson(url, retries, timeoutMs)
+    // 分时接口与实时接口同域，并发时也可能超时，给更宽松的预算
+    const json = await fetchJson(url, retries, timeoutMs, 12_000)
     const klines = json?.data?.klines ?? []
     if (!klines.length) return []
 
@@ -449,7 +430,19 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
       : null
   const yesterdayAmount = historyYesterdayAmount ?? (trendYesterday > 0 ? trendYesterday : null)
 
-  const todayFlowList = todayListRaw.map((t, i) => t || todayHistoryList[i] || null)
+  // 今日资金流优先级：实时接口 > 历史日线今日 > 分时最后一个点（实时接口间歇性失败时的降级）
+  // 注意：必须基于 INDICES 遍历，不能基于 todayListRaw（实时接口失败时为空数组，会导致 todayFlowList 也为空）
+  const todayFlowList = INDICES.map((_, i) => {
+    const t = todayListRaw[i]
+    if (t) return t
+    if (todayHistoryList[i]) return todayHistoryList[i]
+    const intraday = intradayList[i]
+    if (Array.isArray(intraday) && intraday.length > 0) {
+      const last = intraday[intraday.length - 1]
+      return { mainNet: last.mainNet, superLargeNet: last.superLargeNet, smallNet: last.smallNet }
+    }
+    return null
+  })
 
   const indices = INDICES.map((idx, i) => ({
     code: idx.code,

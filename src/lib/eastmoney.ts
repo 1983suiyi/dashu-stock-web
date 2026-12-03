@@ -326,6 +326,7 @@ const toStockRecord = (
     pledge?: { ratio: number; tradeDate: string }
     operatingCashFlow?: number | null
     parentNetProfit?: number | null
+    deductedNetProfit?: number | null
   },
 ): StockRecord | null => {
   const secucode = toText(row.SECUCODE)
@@ -359,6 +360,7 @@ const toStockRecord = (
     pledgeDate: extras.pledge?.tradeDate,
     operatingCashFlow: extras.operatingCashFlow ?? null,
     parentNetProfit: extras.parentNetProfit ?? null,
+    deductedNetProfit: extras.deductedNetProfit ?? null,
     highPrice1y: null,
     lowPrice1y: null,
     lowPrice3y: null,
@@ -403,6 +405,15 @@ export const fetchRealMarketData = async (
     filter: `(REPORTDATE='${profitDate}')`,
   })
 
+  onProgress?.('正在获取最近一期利润表数据…')
+  const incomeDate = await latestReportDate('RPT_DMSK_FN_INCOME', 'REPORT_DATE')
+  const incomeRows = await queryAll({
+    reportName: 'RPT_DMSK_FN_INCOME',
+    sortColumns: 'SECURITY_CODE',
+    sortTypes: 1,
+    filter: `(REPORT_DATE='${incomeDate}')`,
+  })
+
   onProgress?.('正在获取近 12 个月分红数据…')
   const dividendPerShare = await fetchDividendPerShare()
 
@@ -430,6 +441,13 @@ export const fetchRealMarketData = async (
     profitByCode.set(code, toNumber(row.PARENT_NETPROFIT))
   }
 
+  // 扣非归母净利润来自利润表（业绩报表无此字段）
+  const deductedProfitByCode = new Map<string, number | null>()
+  for (const row of incomeRows) {
+    const code = toText(row.SECURITY_CODE)
+    if (code) deductedProfitByCode.set(code, toNumber(row.DEDUCT_PARENT_NETPROFIT))
+  }
+
   const stocks: StockRecord[] = []
   const seen = new Set<string>()
 
@@ -448,6 +466,7 @@ export const fetchRealMarketData = async (
       pledge: pledgeRatios.get(code),
       operatingCashFlow: operatingCashFlows.get(code),
       parentNetProfit: profitByCode.get(code) ?? null,
+      deductedNetProfit: deductedProfitByCode.get(code) ?? null,
     })
     if (stock) stocks.push(stock)
   }
@@ -485,14 +504,16 @@ export const fetchStockByCode = async (
   if (!valuationRow) return null
 
   onProgress?.(`正在补齐 ${code} 的财务与风险数据…`)
-  const [balanceDate, profitDate] = await Promise.all([
+  const [balanceDate, profitDate, incomeDate] = await Promise.all([
     latestReportDate('RPT_DMSK_FN_BALANCE', 'REPORT_DATE'),
     latestReportDate('RPT_LICO_FN_CPD', 'REPORTDATE'),
+    latestReportDate('RPT_DMSK_FN_INCOME', 'REPORT_DATE'),
   ])
 
   const [
     balanceRows,
     profitRows,
+    incomeRows,
     dividendPerShare,
     goodwillRatios,
     pledgeRatios,
@@ -510,6 +531,12 @@ export const fetchStockByCode = async (
       sortTypes: 1,
       filter: `(REPORTDATE='${profitDate}')(SECURITY_CODE="${code}")`,
     }),
+    queryAll({
+      reportName: 'RPT_DMSK_FN_INCOME',
+      sortColumns: 'SECURITY_CODE',
+      sortTypes: 1,
+      filter: `(REPORT_DATE='${incomeDate}')(SECURITY_CODE="${code}")`,
+    }),
     fetchDividendPerShare(code),
     fetchGoodwillRatios(code),
     fetchPledgeRatios(code),
@@ -524,5 +551,6 @@ export const fetchStockByCode = async (
     pledge: pledgeRatios.get(code),
     operatingCashFlow: operatingCashFlows.get(code),
     parentNetProfit: toNumber(profitRows[0]?.PARENT_NETPROFIT),
+    deductedNetProfit: toNumber(incomeRows[0]?.DEDUCT_PARENT_NETPROFIT),
   })
 }

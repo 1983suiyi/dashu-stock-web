@@ -120,6 +120,7 @@ const csvHeaders = [
   'pledgeRatio',
   'operatingCashFlow',
   'parentNetProfit',
+  'deductedNetProfit',
   'isST',
 ]
 
@@ -151,6 +152,8 @@ type HoldingImport = {
   name: string
   weight: number | null
   costPrice: number | null
+  /** 买入日期 YYYY-MM-DD，用于按持有时间确定卖出阈值（方案四） */
+  buyDate: string | null
   source: 'manual' | 'csv'
 }
 
@@ -160,6 +163,9 @@ type HoldingDetail = PortfolioHolding & {
   pb: number | null
   pe: number | null
   costPrice: number | null
+  buyDate: string | null
+  parentNetProfit: number | null
+  operatingCashFlow: number | null
   sourceLabel: string
   weightKnown: boolean
 }
@@ -291,6 +297,47 @@ const parseLooseNumber = (value: string): number | null => {
   return Number.isFinite(parsed) ? parsed : null
 }
 
+/**
+ * 宽松解析日期字符串，支持 2024-01-15 / 2024/1/15 / 2024年1月15日 / 20240115 等格式。
+ * 返回 YYYY-MM-DD 字符串，无法解析时返回 null。
+ */
+const parseLooseDate = (value: string): string | null => {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+
+  // YYYY-MM-DD 或 YYYY/MM/DD 或 YYYY.MM.DD
+  const m = trimmed.match(/(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/)
+  if (m) {
+    const y = Number(m[1])
+    const mo = Number(m[2])
+    const d = Number(m[3])
+    if (y >= 2000 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+    }
+  }
+
+  // 纯数字 YYYYMMDD
+  const pure = trimmed.replace(/\D/g, '')
+  if (pure.length === 8) {
+    const y = Number(pure.slice(0, 4))
+    const mo = Number(pure.slice(4, 6))
+    const d = Number(pure.slice(6, 8))
+    if (y >= 2000 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+    }
+  }
+
+  // ISO Date 解析兜底
+  const iso = new Date(trimmed)
+  if (!Number.isNaN(iso.getTime())) {
+    const y = iso.getFullYear()
+    if (y >= 2000 && y <= 2100) {
+      return `${y}-${String(iso.getMonth() + 1).padStart(2, '0')}-${String(iso.getDate()).padStart(2, '0')}`
+    }
+  }
+  return null
+}
+
 const toRatio = (value: string): number | null => {
   const parsed = parseLooseNumber(value)
   if (parsed === null) return null
@@ -345,6 +392,7 @@ const parseCsv = (text: string): StockRecord[] => {
       pledgeRatio: parseNumberCell(get('pledgeRatio')),
       operatingCashFlow: parseNumberCell(get('operatingCashFlow')),
       parentNetProfit: parseNumberCell(get('parentNetProfit')),
+      deductedNetProfit: parseNumberCell(get('deductedNetProfit')),
       highPrice1y: parseNumberCell(get('highPrice1y')),
       lowPrice1y: parseNumberCell(get('lowPrice1y')),
       lowPrice3y: parseNumberCell(get('lowPrice3y')),
@@ -391,6 +439,14 @@ const parseHoldingsCsv = (text: string): HoldingImport[] => {
     '证券市值',
     '最新市值',
   ])
+  const buyDateIndex = headerIndexOf(headers, [
+    'buydate',
+    '买入日期',
+    '建仓日期',
+    '成交日期',
+    '持股日期',
+    '首次买入',
+  ])
 
   const rawItems = rows
     .slice(1)
@@ -403,6 +459,8 @@ const parseHoldingsCsv = (text: string): HoldingImport[] => {
         costPriceIndex >= 0 ? parseLooseNumber(values[costPriceIndex] ?? '') : null,
       marketValue:
         marketValueIndex >= 0 ? parseLooseNumber(values[marketValueIndex] ?? '') : null,
+      buyDate:
+        buyDateIndex >= 0 ? parseLooseDate(values[buyDateIndex] ?? '') : null,
     }))
     .filter((item) => item.code)
 
@@ -428,6 +486,7 @@ const parseHoldingsCsv = (text: string): HoldingImport[] => {
         ...existing,
         name: existing.name || item.name,
         costPrice: existing.costPrice ?? item.costPrice,
+        buyDate: existing.buyDate ?? item.buyDate,
         weight:
           existing.weight !== null && derivedWeight !== null
             ? existing.weight + derivedWeight
@@ -441,6 +500,7 @@ const parseHoldingsCsv = (text: string): HoldingImport[] => {
       name: item.name,
       weight: derivedWeight,
       costPrice: item.costPrice,
+      buyDate: item.buyDate,
       source: 'csv',
     })
   }
@@ -466,6 +526,12 @@ const gainView = (value: number | null, digits = 0) =>
 const yi = (value: number | null, digits = 0) =>
   value === null ? '—' : (value / 1e8).toFixed(digits)
 
+/** 以「亿」为单位展示金额（元 → 亿元），用于净利润等财报科目 */
+const yiView = (value: number | null | undefined, digits = 2) =>
+  value === null || value === undefined
+    ? '—'
+    : `${(value / 1e8).toFixed(digits)} 亿`
+
 /**
  * 个股 PB 相对「行业 PB 底」的偏离分档：
  * 贴近底部（≤10%）为绿色，偏离 10%~20% 为黄色，≥20% 为红色。
@@ -482,6 +548,144 @@ const pbFloorTitle = (stock: ScoredStock) => {
     return '行业 PB 底缺失，暂无法比较'
   }
   return `距行业 PB 底 +${stock.pbVsFloorPct.toFixed(1)}%（${stock.industry} PB 底 ${stock.industryPbFloor.toFixed(2)}）`
+}
+
+/** 持仓操作建议类型 */
+type HoldingActionType = 'reduce' | 'add' | 'loss' | 'normal' | 'unknown'
+
+type HoldingActionStatus = {
+  type: HoldingActionType
+  /** 徽章文案 */
+  label: string
+  /** 悬浮/辅助说明 */
+  detail: string
+}
+
+/**
+ * 方案四：按持有时间确定减半卖出阈值（默认每年内生+外生价值增加 15%）。
+ * 1年100%、2年130%、3年165%、4年204%、5年250%、6年302%。
+ */
+const schemeFourThreshold = (buyDate: string | null, today: Date): number | null => {
+  if (!buyDate) return null
+  const buy = new Date(buyDate)
+  if (Number.isNaN(buy.getTime())) return null
+  const years = (today.getTime() - buy.getTime()) / (365.25 * 24 * 3600 * 1000)
+  if (years >= 6) return 302
+  if (years >= 5) return 250
+  if (years >= 4) return 204
+  if (years >= 3) return 165
+  if (years >= 2) return 130
+  if (years >= 1) return 100
+  return null
+}
+
+/**
+ * 根据大数投资卖出法则计算持仓操作建议：
+ * - 亏损警告：最新报告期归母净利润为负
+ * - 减仓提醒：涨幅达到方案一(100%)/方案二(按买入PB)/方案四(按持有时间)中的最低阈值
+ * - 补仓提醒：浮亏且当前 PB 低于买入估算 PB 且评分仍达标
+ */
+const computeHoldingAction = (
+  item: HoldingDetail,
+  scoreThreshold: number,
+  today = new Date(),
+): HoldingActionStatus => {
+  // 亏损警告优先（三季报/年报连续亏损则注意）
+  if (item.parentNetProfit !== null && item.parentNetProfit < 0) {
+    return {
+      type: 'loss',
+      label: '亏损警告',
+      detail: '最新报告期归母净利润为负，可考虑在年报前卖出',
+    }
+  }
+
+  if (item.costPrice === null || item.price === null || item.costPrice <= 0 || item.price <= 0) {
+    return {
+      type: 'unknown',
+      label: '数据不足',
+      detail: '缺少成本价或现价，无法计算操作建议',
+    }
+  }
+
+  const gainPct = ((item.price - item.costPrice) / item.costPrice) * 100
+
+  // 估算买入时 PB：PB = 股价/每股净资产，假设每股净资产不变
+  const buyPb =
+    item.pb !== null && item.price > 0 ? item.pb * (item.costPrice / item.price) : null
+
+  // 方案二：根据买入时估值确定卖出比例
+  // 2倍PB买入→涨50%减半；1.5倍PB→涨75%；1倍PB→涨100%
+  let scheme2Threshold = 100
+  if (buyPb !== null) {
+    if (buyPb >= 2) scheme2Threshold = 50
+    else if (buyPb >= 1.5) scheme2Threshold = 75
+    else scheme2Threshold = 100
+  }
+
+  // 方案四：按持有时间
+  const scheme4 = schemeFourThreshold(item.buyDate, today)
+
+  // 减仓阈值取各方案最保守值（方案一 100% 为兜底）
+  const thresholds = [100, scheme2Threshold]
+  if (scheme4 !== null) thresholds.push(scheme4)
+  const reduceThreshold = Math.min(...thresholds)
+
+  if (gainPct >= reduceThreshold) {
+    const sources: string[] = []
+    if (reduceThreshold === scheme2Threshold) sources.push(`方案二(${scheme2Threshold}%)`)
+    if (scheme4 !== null && reduceThreshold === scheme4) sources.push(`方案四(${scheme4}%)`)
+    if (reduceThreshold === 100 && sources.length === 0) sources.push('方案一(100%)')
+    return {
+      type: 'reduce',
+      label: '建议减半卖出',
+      detail: `当前涨幅 ${gainPct.toFixed(1)}% ≥ 阈值 ${reduceThreshold}%（${sources.join('、')}）`,
+    }
+  }
+
+  // 补仓提醒：浮亏 + 估值更便宜 + 评分仍达标
+  if (
+    gainPct < 0 &&
+    buyPb !== null &&
+    item.pb !== null &&
+    item.pb < buyPb &&
+    item.score >= scoreThreshold
+  ) {
+    return {
+      type: 'add',
+      label: '可考虑补仓',
+      detail: `浮亏 ${(-gainPct).toFixed(1)}%，当前 PB ${item.pb.toFixed(2)} 低于买入估算 PB ${buyPb.toFixed(2)}，评分仍达标`,
+    }
+  }
+
+  // 接近阈值的提前提示（达到 80% 阈值时提醒关注）
+  if (gainPct >= reduceThreshold * 0.8) {
+    return {
+      type: 'normal',
+      label: '关注',
+      detail: `当前涨幅 ${gainPct.toFixed(1)}%，距减半卖出阈值 ${reduceThreshold}% 还差 ${(reduceThreshold - gainPct).toFixed(1)}%`,
+    }
+  }
+
+  return {
+    type: 'normal',
+    label: '持有',
+    detail: `当前涨幅 ${gainPct.toFixed(1)}%，减半卖出阈值 ${reduceThreshold}%`,
+  }
+}
+
+const actionBadgeClass = (type: HoldingActionType) => {
+  switch (type) {
+    case 'reduce':
+      return 'action-badge action-reduce'
+    case 'add':
+      return 'action-badge action-add'
+    case 'loss':
+      return 'action-badge action-loss'
+    case 'unknown':
+      return 'action-badge action-unknown'
+    default:
+      return 'action-badge action-normal'
+  }
 }
 
 /** 扫雷四项的结构化结果：资产负债率、商誉、股权质押、经营现金流 */
@@ -1065,6 +1269,7 @@ function App() {
   const [holdingCodeInput, setHoldingCodeInput] = useState('')
   const [holdingWeightInput, setHoldingWeightInput] = useState('')
   const [holdingCostInput, setHoldingCostInput] = useState('')
+  const [holdingDateInput, setHoldingDateInput] = useState('')
   const [cashBalance, setCashBalance] = useState(0)
   const [cashBalanceInput, setCashBalanceInput] = useState('0')
   const [totalAssets, setTotalAssets] = useState<number | null>(null)
@@ -1274,6 +1479,9 @@ function App() {
           pb: stockMatched?.pb ?? null,
           pe: stockMatched?.pe ?? null,
           costPrice: item.costPrice,
+          buyDate: item.buyDate ?? null,
+          parentNetProfit: stockMatched?.parentNetProfit ?? null,
+          operatingCashFlow: stockMatched?.operatingCashFlow ?? null,
           reason: item.source === 'manual' ? '手动添加' : 'CSV 导入',
           sourceLabel: item.source === 'manual' ? '手动添加' : '同花顺/CSV 导入',
         }
@@ -2355,6 +2563,9 @@ function App() {
     const costPrice = holdingCostInput.trim()
       ? parseLooseNumber(holdingCostInput)
       : null
+    const buyDate = holdingDateInput.trim()
+      ? parseLooseDate(holdingDateInput)
+      : null
     let addWarning = ''
 
     if (!code) {
@@ -2367,6 +2578,10 @@ function App() {
     }
     if (holdingCostInput.trim() && costPrice === null) {
       setWarning('请填写有效的成本价，例如 12.36。')
+      return
+    }
+    if (holdingDateInput.trim() && buyDate === null) {
+      setWarning('请填写有效的买入日期，例如 2024-06-15。')
       return
     }
 
@@ -2413,6 +2628,7 @@ function App() {
           name: matched?.name ?? code,
           weight,
           costPrice,
+          buyDate,
           source: 'manual',
         },
       ]
@@ -2420,6 +2636,7 @@ function App() {
     setHoldingCodeInput('')
     setHoldingWeightInput('')
     setHoldingCostInput('')
+    setHoldingDateInput('')
     setWarning(addWarning)
     setMessage(
       `已添加持仓：${matched?.name ?? code}，持仓占比 ${(weight * 100).toFixed(2)}%，成本价 ${costPrice === null ? '未填写' : costPrice.toFixed(2)}。`,
@@ -2592,6 +2809,9 @@ function App() {
       fixed(
         stock.parentNetProfit === null ? null : stock.parentNetProfit / 1e8,
       ),
+      fixed(
+        stock.deductedNetProfit === null ? null : stock.deductedNetProfit / 1e8,
+      ),
       cash.negative ? '为负' : fixed(cash.ratio),
       stock.eligible ? '通过' : '未通过',
       stock.notes.join(' / '),
@@ -2631,6 +2851,7 @@ function App() {
           '股权质押比例(%)',
           '经营活动现金流(亿)',
           '归母净利润(亿)',
+          '扣非净利润(亿)',
           '现金含量',
           '是否通过',
           '风险提示',
@@ -2652,6 +2873,7 @@ function App() {
         item.weightKnown ? (item.targetWeight * 100).toFixed(2) : '',
         fixed(item.costPrice),
         fixed(item.price),
+        item.buyDate ?? '',
         item.sourceLabel,
       ]
     })
@@ -2668,6 +2890,7 @@ function App() {
           '持仓占比(%)',
           '成本价',
           '现价',
+          '买入日期',
           '来源',
         ],
         rows,
@@ -3945,6 +4168,8 @@ function App() {
                 </span>
                 <span>一年内低点 {show(selectedStock.lowPrice1y)}</span>
                 <span>三年内低点 {show(selectedStock.lowPrice3y)}</span>
+                <span>归母净利润 {yiView(selectedStock.parentNetProfit)}</span>
+                <span>扣非净利润 {yiView(selectedStock.deductedNetProfit)}</span>
               </div>
               {(() => {
                 const riskItems = getRiskItems(selectedStock)
@@ -4375,6 +4600,14 @@ function App() {
             placeholder="例如 12.36"
           />
         </label>
+        <label className="inline-search">
+          <span>买入日期</span>
+          <input
+            value={holdingDateInput}
+            onChange={(event) => setHoldingDateInput(event.target.value)}
+            placeholder="例如 2024-06-15（选填）"
+          />
+        </label>
         <button type="button" onClick={handleAddHolding}>
           添加持仓
         </button>
@@ -4394,6 +4627,9 @@ function App() {
       <p className="helper-text">
         支持直接导入同花顺/通用 CSV。优先识别“持仓占比/仓位/权重”和“成本价/买入价/成交均价”；若缺少占比但存在“市值/持仓市值”，则会按市值自动折算持仓占比。
       </p>
+      <p className="helper-text">
+        操作建议依据大数投资卖出法则：方案一（一年内上涨 100% 减半）、方案二（按买入时 PB 确定涨幅阈值：2PB→50%、1.5PB→75%、1PB→100%）、方案四（按持有时间：1 年 100%、2 年 130%、3 年 165%…）；补仓提醒需满足浮亏且当前 PB 低于买入估算 PB 且评分仍达标；最新报告期归母净利润为负时提示亏损警告。
+      </p>
       <div className="table-wrap">
         <table>
           <thead>
@@ -4407,12 +4643,14 @@ function App() {
               <th>持仓占比</th>
               <th>成本价</th>
               <th>现价</th>
+              <th>操作建议</th>
               <th>来源</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
             {holdingDetails.map((item) => {
+              const action = computeHoldingAction(item, config.scoreThreshold)
               return (
                 <tr key={item.code}>
                   <td>{item.code}</td>
@@ -4424,6 +4662,18 @@ function App() {
                   <td>{item.weightKnown ? `${(item.targetWeight * 100).toFixed(2)}%` : '—'}</td>
                   <td>{show(item.costPrice)}</td>
                   <td>{show(item.price)}</td>
+                  <td>
+                    <div className="risk-popover action-popover">
+                      <span
+                        className={actionBadgeClass(action.type)}
+                      >
+                        {action.label}
+                      </span>
+                      <div className="risk-bubble action-bubble">
+                        {action.detail}
+                      </div>
+                    </div>
+                  </td>
                   <td>{item.sourceLabel}</td>
                   <td>
                     <button
@@ -4439,7 +4689,7 @@ function App() {
             })}
             {holdingDetails.length === 0 && (
               <tr>
-                <td colSpan={11}>
+                <td colSpan={12}>
                   暂无持仓数据。请手动添加，或导入同花顺导出的持仓 CSV。
                 </td>
               </tr>
