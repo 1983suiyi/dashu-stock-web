@@ -109,9 +109,11 @@ const fetchRealtime = async ({ retries = 6, timeoutMs = 4_000 } = {}) => {
   })
 }
 
-/** 实时成交额：腾讯接口，一次拉上证+深证（稳定，不依赖东财） */
+/** 实时指数行情：腾讯接口，一次拉上证+深证+创业板+沪深300（稳定，不依赖东财）。
+ *  返回：{ code -> { price, change, changePct, amount } }，amount 单位为元。
+ */
 const fetchAmountRealtime = async ({ timeoutMs = 8_000 } = {}) => {
-  const url = 'https://qt.gtimg.cn/q=sh000001,sz399001'
+  const url = 'https://qt.gtimg.cn/q=sh000001,sz399001,sz399006,sh000300'
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   const res = await fetch(url, {
@@ -120,17 +122,29 @@ const fetchAmountRealtime = async ({ timeoutMs = 8_000 } = {}) => {
   })
   clearTimeout(timer)
   const text = await res.text()
-  // 解析：v_sh000001="1~上证指数~000001~...~成交额(万元)~..."
-  const result = { sh: 0, sz: 0 }
+  // 腾讯字段：parts[3]=现价, parts[31]=涨跌额, parts[32]=涨跌幅(%), parts[37]=成交额(万元)
+  // 同时提取 code 与名称
+  const result = {}
   const lines = text.split(';').filter((l) => l.trim())
   for (const line of lines) {
-    const m = line.match(/v_(sh|sz)\d+="(.*)"/)
+    const m = line.match(/v_(?:sh|sz)(\d+)="(.*)"/)
     if (!m) continue
+    const code = m[1]
     const parts = m[2].split('~')
-    const amountWan = Number(parts[37] ?? 0) // 成交额（万元）
-    if (m[1] === 'sh') result.sh = amountWan * 1e4 // 万元 → 元
-    else if (m[1] === 'sz') result.sz = amountWan * 1e4
+    const price = Number(parts[3] ?? 0) || null
+    const change = Number(parts[31] ?? 0) || null
+    const changePct = Number(parts[32] ?? 0) || null
+    const amountWan = Number(parts[37] ?? 0)
+    result[code] = {
+      price: price && price > 0 ? price : null,
+      change: change !== null ? change : null,
+      changePct: changePct !== null ? changePct : null,
+      amount: amountWan * 1e4, // 万元 → 元
+    }
   }
+  // 兼容旧用法：保留 sh/sz 合计成交额
+  result.sh = (result['000001']?.amount ?? 0)
+  result.sz = (result['399001']?.amount ?? 0)
   return result
 }
 
@@ -444,29 +458,36 @@ const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
     return null
   })
 
-  const indices = INDICES.map((idx, i) => ({
-    code: idx.code,
-    name: idx.name,
-    today: tradingDay && todayFlowList[i]
-      ? {
-          mainNet: todayFlowList[i].mainNet,
-          superLargeNet: todayFlowList[i].superLargeNet,
-          smallNet: todayFlowList[i].smallNet,
-        }
-      : null,
-    yesterday: yesterdayList[i]
-      ? {
-          date: yesterdayList[i].date,
-          mainNet: yesterdayList[i].mainNet,
-          superLargeNet: yesterdayList[i].superLargeNet,
-          smallNet: yesterdayList[i].smallNet,
-        }
-      : null,
-    // 近 N 个交易日资金流序列，供前端绘制曲线图
-    series: Array.isArray(historyList[i]?.series) ? historyList[i].series : [],
-    // 当日 5 分钟级资金流序列，供前端绘制分时图
-    intradaySeries: Array.isArray(intradayList[i]) ? intradayList[i] : [],
-  }))
+  const indices = INDICES.map((idx, i) => {
+    const quote = amountRealtime[idx.code] ?? {}
+    return {
+      code: idx.code,
+      name: idx.name,
+      price: quote.price ?? null,
+      change: quote.change ?? null,
+      changePct: quote.changePct ?? null,
+      amount: quote.amount ?? null,
+      today: tradingDay && todayFlowList[i]
+        ? {
+            mainNet: todayFlowList[i].mainNet,
+            superLargeNet: todayFlowList[i].superLargeNet,
+            smallNet: todayFlowList[i].smallNet,
+          }
+        : null,
+      yesterday: yesterdayList[i]
+        ? {
+            date: yesterdayList[i].date,
+            mainNet: yesterdayList[i].mainNet,
+            superLargeNet: yesterdayList[i].superLargeNet,
+            smallNet: yesterdayList[i].smallNet,
+          }
+        : null,
+      // 近 N 个交易日资金流序列，供前端绘制曲线图
+      series: Array.isArray(historyList[i]?.series) ? historyList[i].series : [],
+      // 当日 5 分钟级资金流序列，供前端绘制分时图
+      intradaySeries: Array.isArray(intradayList[i]) ? intradayList[i] : [],
+    }
+  })
 
   // 全市场合计 = 上证指数 + 深证成指（沪市全A股 + 深市全A股）。
   // 创业板指成分股已包含在深证成指中，沪深300成分股分散在上证/深证中，

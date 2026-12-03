@@ -898,6 +898,10 @@ type IntradayFlowPoint = {
 type CapitalFlowIndex = {
   code: string
   name: string
+  price: number | null
+  change: number | null
+  changePct: number | null
+  amount: number | null
   today: CapitalFlowItem | null
   yesterday: (CapitalFlowItem & { date: string }) | null
   series?: CapitalFlowSeriesPoint[]
@@ -3153,6 +3157,61 @@ function App() {
           <p className="muted">今日休市，无实时资金流向数据。</p>
         ) : (
           <>
+            {/* 同花顺风格：主要指数行情卡片横排 */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(4, 1fr)',
+                gap: '12px',
+                marginBottom: '16px',
+              }}
+            >
+              {capitalFlow.indices.map((idx) => {
+                  const isUp = (idx.changePct ?? 0) > 0
+                  const isDown = (idx.changePct ?? 0) < 0
+                  const color = isUp ? '#ef4444' : isDown ? '#22c55e' : 'inherit'
+                  const amountYi = idx.amount != null ? idx.amount / 1e8 : null
+                  return (
+                    <div
+                      key={idx.code}
+                      style={{
+                        background: 'rgba(255,255,255,0.03)',
+                        border: '1px solid rgba(255,255,255,0.08)',
+                        borderRadius: '10px',
+                        padding: '14px 16px',
+                      }}
+                    >
+                      <div style={{ fontSize: '13px', opacity: 0.7, marginBottom: '6px' }}>
+                        {idx.name}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: '28px',
+                          fontWeight: 700,
+                          color,
+                          lineHeight: 1.2,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {idx.price != null ? idx.price.toFixed(2) : '—'}
+                      </div>
+                      <div style={{ fontSize: '13px', color, marginTop: '4px', fontVariantNumeric: 'tabular-nums' }}>
+                        {idx.change != null
+                          ? `${idx.change > 0 ? '+' : ''}${idx.change.toFixed(2)}`
+                          : '—'}
+                        {'  '}
+                        {idx.changePct != null
+                          ? `${idx.changePct > 0 ? '+' : ''}${idx.changePct.toFixed(2)}%`
+                          : '—'}
+                      </div>
+                      <div style={{ fontSize: '12px', opacity: 0.5, marginTop: '6px' }}>
+                        成交额 {amountYi != null ? `${amountYi.toFixed(0)}亿` : '—'}
+                      </div>
+                    </div>
+                  )
+                })}
+            </div>
+
             {/* 沪深两市合计（上证+深证） */}
             {(() => {
               const total = capitalFlow.marketTotal
