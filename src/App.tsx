@@ -14,7 +14,6 @@ import {
   fetchKlines,
   toSymbol,
 } from './lib/kline'
-import { fetchIndexHistory } from './lib/market-cycle'
 import {
   CYCLICAL_STRONG_THRESHOLD,
   classifyCyclical,
@@ -25,7 +24,6 @@ import {
 import { IndustryCycleChart } from './components/IndustryCycleChart'
 import { StockValuationChart } from './components/StockValuationChart'
 import { BullBearSection } from './components/BullBearSection'
-import { CandlestickChart } from './components/CandlestickChart'
 import { CapitalFlowLineChart } from './components/CapitalFlowLineChart'
 import { UserMenu } from './auth/UserMenu'
 import { useSession } from './auth/session'
@@ -72,7 +70,6 @@ import type {
   StockRecord,
   StockValuationResponse,
   StrategyConfig,
-  Candle,
 } from './types'
 import type { CyclicalityScore } from './lib/cycle'
 
@@ -873,15 +870,8 @@ const INDEX_REFRESH_INTERVAL_MS = 60_000
 /** 资金流向刷新间隔（秒） */
 const CAPITAL_FLOW_REFRESH_MS = 30_000
 
-/** 资金流向指数 code → 腾讯行情 symbol（用于拉取 K 线） */
-const INDEX_CODE_TO_SYMBOL: Record<string, string> = {
-  '000001': 'sh000001',
-  '399001': 'sz399001',
-  '399006': 'sz399006',
-  '000300': 'sh000300',
-}
-/** K 线默认展示近 N 个交易日 */
-const KLINE_DISPLAY_DAYS = 60
+/** 沪深双创：参与资金总和聚合的指数 code（上证 + 深证 + 创业板） */
+const HSCC_INDEX_CODES = ['000001', '399001', '399006']
 
 type CapitalFlowItem = {
   mainNet: number
@@ -1203,10 +1193,6 @@ function App() {
   const indexRefreshInFlightRef = useRef(false)
   const [capitalFlow, setCapitalFlow] = useState<CapitalFlowPayload | null>(null)
   const [capitalFlowUpdatedAt, setCapitalFlowUpdatedAt] = useState<Date | null>(null)
-  // 资金流向页 K 线图：按 symbol 缓存最近一段日线，支持指数切换
-  const [indexKlineMap, setIndexKlineMap] = useState<Record<string, Candle[]>>({})
-  const [activeKlineSymbol, setActiveKlineSymbol] = useState<string>(INDEX_CODE_TO_SYMBOL['000001'])
-  const [klineLoading, setKlineLoading] = useState(false)
   // 个股资金流：按分组管理自选股，仅当前分组中的股票会被查询
   const [watchGroups, setWatchGroups] = useState<WatchGroup[]>(() => loadWatchGroups())
   const [watchGroupDeviceId] = useState(() => loadWatchGroupDeviceId())
@@ -1521,6 +1507,44 @@ function App() {
     () => capitalEvents.reduce((sum, item) => sum + signedCapitalAmount(item), 0),
     [capitalEvents],
   )
+  /** 沪深双创（上证+深证+创业板）资金流总和：按日期/时间聚合三个指数的主力、超大单、小单净流入 */
+  const hsccCapitalFlow = useMemo(() => {
+    const indices = (capitalFlow?.indices ?? []).filter((idx) =>
+      HSCC_INDEX_CODES.includes(idx.code),
+    )
+    const seriesMap = new Map<string, CapitalFlowSeriesPoint>()
+    for (const idx of indices) {
+      for (const p of idx.series ?? []) {
+        const existing = seriesMap.get(p.date)
+        if (existing) {
+          existing.mainNet += p.mainNet
+          existing.superLargeNet += p.superLargeNet
+          existing.smallNet += p.smallNet
+        } else {
+          seriesMap.set(p.date, { ...p })
+        }
+      }
+    }
+    const series = [...seriesMap.values()].sort((a, b) => a.date.localeCompare(b.date))
+
+    const intradayMap = new Map<string, IntradayFlowPoint>()
+    for (const idx of indices) {
+      for (const p of idx.intradaySeries ?? []) {
+        const existing = intradayMap.get(p.time)
+        if (existing) {
+          existing.mainNet += p.mainNet
+          existing.superLargeNet += p.superLargeNet
+          existing.smallNet += p.smallNet
+        } else {
+          intradayMap.set(p.time, { ...p })
+        }
+      }
+    }
+    const intradaySeries = [...intradayMap.values()].sort((a, b) =>
+      a.time.localeCompare(b.time),
+    )
+    return { series, intradaySeries }
+  }, [capitalFlow])
   const holdingWeightedPb = useMemo(
     () =>
       weightedAverage(
@@ -2097,29 +2121,6 @@ function App() {
     const timer = window.setInterval(refresh, CAPITAL_FLOW_REFRESH_MS)
     return () => window.clearInterval(timer)
   }, [activeView])
-
-  // 资金流向页 K 线：进入「实时行情」页或切换指数时，按需拉取对应指数近一年日线（取最近 60 根展示）
-  useEffect(() => {
-    if (activeView !== 'realtime') return
-    if (indexKlineMap[activeKlineSymbol]) return
-    let cancelled = false
-    setKlineLoading(true)
-    fetchIndexHistory(activeKlineSymbol, 1)
-      .then((payload) => {
-        if (cancelled) return
-        const candles = (payload.candles ?? []).slice(-KLINE_DISPLAY_DAYS)
-        setIndexKlineMap((prev) => ({ ...prev, [activeKlineSymbol]: candles }))
-      })
-      .catch(() => {
-        // 静默失败，K 线缺失不影响资金流展示
-      })
-      .finally(() => {
-        if (!cancelled) setKlineLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [activeView, activeKlineSymbol, indexKlineMap])
 
   // 自选分组持久化：写本地 + 异步同步云端（多设备共享）
   useEffect(() => {
@@ -3262,47 +3263,20 @@ function App() {
                 }}
               >
                 <div style={{ fontWeight: 700, fontSize: '15px', color: '#93c5fd' }}>
-                  指数 K 线走势
+                  沪深双创资金趋势
                   <span style={{ fontWeight: 400, fontSize: '12px', opacity: 0.6, marginLeft: '8px' }}>
-                    近 {KLINE_DISPLAY_DAYS} 个交易日 · 红涨绿跌
+                    上证 + 深证 + 创业板 主力 / 超大单 / 小单净流入
                   </span>
                 </div>
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                  {capitalFlow.indices.map((idx) => {
-                    const symbol = INDEX_CODE_TO_SYMBOL[idx.code]
-                    if (!symbol) return null
-                    const active = symbol === activeKlineSymbol
-                    return (
-                      <button
-                        key={idx.code}
-                        type="button"
-                        onClick={() => setActiveKlineSymbol(symbol)}
-                        style={{
-                          padding: '4px 12px',
-                          fontSize: '12px',
-                          borderRadius: '6px',
-                          border: active ? '1px solid #60a5fa' : '1px solid rgba(255,255,255,0.15)',
-                          background: active ? 'rgba(59,130,246,0.18)' : 'rgba(255,255,255,0.04)',
-                          color: active ? '#bfdbfe' : 'inherit',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {idx.name}
-                      </button>
-                    )
-                  })}
-                </div>
               </div>
-              {klineLoading && !indexKlineMap[activeKlineSymbol] ? (
-                <p className="muted" style={{ margin: '12px 0' }}>正在加载 K 线数据…</p>
-              ) : indexKlineMap[activeKlineSymbol]?.length ? (
-                <CandlestickChart
-                  candles={indexKlineMap[activeKlineSymbol]}
-                  showVolume
+              {hsccCapitalFlow.series.length > 0 || hsccCapitalFlow.intradaySeries.length > 0 ? (
+                <CapitalFlowLineChart
+                  series={hsccCapitalFlow.series}
+                  intradaySeries={hsccCapitalFlow.intradaySeries}
                   height={260}
                 />
               ) : (
-                <p className="muted" style={{ margin: '12px 0' }}>暂无 K 线数据。</p>
+                <p className="muted" style={{ margin: '12px 0' }}>暂无资金流数据。</p>
               )}
             </div>
 
