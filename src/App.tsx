@@ -1195,6 +1195,129 @@ const fetchStockFlowDirect = async (
 const hasStockFlowData = (payload: StockCapitalFlowPayload | null): boolean =>
   Boolean(payload?.stocks?.some((item) => item.mainNet !== null || item.price !== null))
 
+/** 资金方向估算的滑动窗口（分钟）与判定阈值，需与服务端 capital-flow.mjs 保持一致。 */
+const DIRECTION_WINDOW = 15
+const DIRECTION_THRESHOLD = 0.05
+
+type MinuteBar = { c: number; h: number; l: number; a: number }
+
+/** CLV：收盘价在当根 K 线高低区间中的位置，[-1,1]。 */
+const clvOf = (bar: MinuteBar): number => {
+  const range = bar.h - bar.l
+  return range > 0 ? (bar.c - bar.l - (bar.h - bar.c)) / range : 0
+}
+
+/** 窗口内按成交额归一的 CLV 压力分解，norm = 流入压力 − 流出压力。 */
+const windowPressure = (bars: MinuteBar[]) => {
+  let inflow = 0
+  let outflow = 0
+  let den = 0
+  for (const bar of bars) {
+    const clv = clvOf(bar)
+    inflow += Math.max(clv, 0) * bar.a
+    outflow += Math.max(-clv, 0) * bar.a
+    den += bar.a
+  }
+  return den > 0
+    ? {
+        norm: (inflow - outflow) / den,
+        inflowStrength: inflow / den,
+        outflowStrength: outflow / den,
+        amount: den,
+      }
+    : { norm: null, inflowStrength: null, outflowStrength: null, amount: 0 }
+}
+
+const classifyDirection = (norm: number | null): CapitalDirectionKind =>
+  norm === null
+    ? 'unknown'
+    : norm > DIRECTION_THRESHOLD
+      ? 'inflow'
+      : norm < -DIRECTION_THRESHOLD
+        ? 'outflow'
+        : 'flat'
+
+const emptyDirectionItem = (code: string, bars = 0): CapitalDirectionItem => ({
+  code,
+  direction: 'unknown',
+  norm: null,
+  inflowStrength: null,
+  outflowStrength: null,
+  recentNorm: null,
+  recentInflowStrength: null,
+  recentOutflowStrength: null,
+  amount: null,
+  bars,
+})
+
+/** 浏览器直连东方财富拉取单只标的今日 1 分钟分时，解析为 { c, h, l, a }。 */
+const fetchMinuteBarsDirect = async (code: string): Promise<MinuteBar[]> => {
+  const json = await jsonpJson<{ data?: { trends?: string[] } }>(
+    'https://push2his.eastmoney.com/api/qt/stock/trends2/get' +
+      `?secid=${stockCodeToSecid(code)}` +
+      '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13' +
+      '&fields2=f51,f52,f53,f54,f55,f56,f57,f58' +
+      '&iscr=0&ndays=1',
+  )
+  const trends = json?.data?.trends ?? []
+  const bars: MinuteBar[] = []
+  for (const line of trends) {
+    const parts = line.split(',')
+    const c = Number(parts[2])
+    const h = Number(parts[3])
+    const l = Number(parts[4])
+    const a = Number(parts[6])
+    if (![c, h, l, a].every(Number.isFinite)) continue
+    bars.push({ c, h, l, a })
+  }
+  return bars
+}
+
+/**
+ * 浏览器直连东方财富估算资金方向，口径与服务端完全一致。
+ * 仅在服务端接口返回空数据时作为兜底调用。
+ */
+const fetchCapitalDirectionDirect = async (
+  codes: string[],
+): Promise<CapitalDirectionPayload | null> => {
+  const uniq = [...new Set(codes.filter((code) => /^\d{6}$/.test(code)))].slice(0, 50)
+  if (uniq.length === 0) return null
+  const items = await Promise.all(
+    uniq.map(async (code) => {
+      let bars: MinuteBar[] = []
+      try {
+        bars = await fetchMinuteBarsDirect(code)
+      } catch {
+        bars = []
+      }
+      if (bars.length < 10) return emptyDirectionItem(code, bars.length)
+      const { norm, inflowStrength, outflowStrength, amount } = windowPressure(bars)
+      const {
+        norm: recentNorm,
+        inflowStrength: recentInflowStrength,
+        outflowStrength: recentOutflowStrength,
+      } = windowPressure(bars.slice(-DIRECTION_WINDOW))
+      return {
+        code,
+        direction: classifyDirection(norm),
+        norm,
+        inflowStrength,
+        outflowStrength,
+        recentNorm,
+        recentInflowStrength,
+        recentOutflowStrength,
+        amount,
+        bars: bars.length,
+      }
+    }),
+  )
+  return { items }
+}
+
+/** 服务端返回是否含有有效方向估算数据，用于决定是否走前端直连兜底。 */
+const hasCapitalDirectionData = (payload: CapitalDirectionPayload | null): boolean =>
+  Boolean(payload?.items?.some((item) => item.norm !== null))
+
 type IndexCache = {
   date: string
   snapshot: IndexSnapshot
@@ -2319,10 +2442,20 @@ function App() {
       if (cancelled || document.visibilityState !== 'visible' || inFlight) return
       inFlight = true
       try {
-        const response = await fetch(`/api/capital-direction?codes=${activeCodesKey}`)
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const payload = (await response.json()) as CapitalDirectionPayload
-        if (cancelled) return
+        let payload: CapitalDirectionPayload | null = null
+        try {
+          const response = await fetch(`/api/capital-direction?codes=${activeCodesKey}`)
+          if (response.ok) {
+            const serverPayload = (await response.json()) as CapitalDirectionPayload
+            if (hasCapitalDirectionData(serverPayload)) payload = serverPayload
+          }
+        } catch {
+          // 服务端不可用时继续尝试前端直连兜底
+        }
+        if (!payload) {
+          payload = await fetchCapitalDirectionDirect(activeCodesKey.split(','))
+        }
+        if (cancelled || !payload) return
         setCapitalDirection(payload)
         setCapitalDirectionUpdatedAt(new Date())
       } catch {
