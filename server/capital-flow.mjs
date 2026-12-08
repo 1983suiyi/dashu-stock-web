@@ -635,24 +635,10 @@ export const queryStockCapitalFlow = async (
   const inFlight = stockInFlight.get(secids)
   if (inFlight) return inFlight
 
-  const request = (async () => {
-    let diff = []
-    try {
-      const json = await fetchJson(
-        'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2' +
-          `&secids=${secids}` +
-          '&fields=f12,f14,f2,f3,f62,f184,f66,f72,f78,f84',
-        retries,
-        timeoutMs,
-      )
-      diff = json?.data?.diff ?? []
-    } catch {
-      diff = []
-    }
-
-    const map = new Map(diff.map((d) => [d.f12, d]))
-    const num = (v) => (v === undefined || v === null || v === '-' ? null : Number(v))
-    const stocks = uniq.map((code) => {
+  const num = (v) => (v === undefined || v === null || v === '-' ? null : Number(v))
+  const parseDiff = (diff) => {
+    const map = new Map((diff ?? []).map((d) => [d.f12, d]))
+    return uniq.map((code) => {
       const d = map.get(code)
       if (!d) {
         return {
@@ -681,8 +667,116 @@ export const queryStockCapitalFlow = async (
         smallNet: num(d.f84),
       }
     })
+  }
 
-    const value = { stocks }
+  /**
+   * 单只查询：用于批量失败时降级。
+   * 东方财富 ulist.np/get 是「一粒老鼠屎」接口——secids 中只要有一个
+   * 无效（如北交所代码、市场前缀错误），整批返回空。逐个查询可保证
+   * 单只失败只影响自身，不污染整组。
+   */
+  const fetchSingle = async (code) => {
+    const empty = () => ({
+      code,
+      name: null,
+      price: null,
+      changePct: null,
+      mainNet: null,
+      mainPct: null,
+      superLargeNet: null,
+      largeNet: null,
+      mediumNet: null,
+      smallNet: null,
+    })
+    try {
+      const json = await fetchJson(
+        'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2' +
+          `&secids=${codeToSecid(code)}` +
+          '&fields=f12,f14,f2,f3,f62,f184,f66,f72,f78,f84',
+        Math.max(1, retries - 2),
+        timeoutMs,
+      )
+      const d = (json?.data?.diff ?? []).find((x) => x.f12 === code)
+      if (!d) return empty()
+      return {
+        code,
+        name: d.f14 ?? null,
+        price: num(d.f2),
+        changePct: num(d.f3),
+        mainNet: num(d.f62),
+        mainPct: num(d.f184),
+        superLargeNet: num(d.f66),
+        largeNet: num(d.f72),
+        mediumNet: num(d.f78),
+        smallNet: num(d.f84),
+      }
+    } catch {
+      return empty()
+    }
+  }
+
+  const request = (async () => {
+    let diff = []
+    try {
+      const json = await fetchJson(
+        'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2' +
+          `&secids=${secids}` +
+          '&fields=f12,f14,f2,f3,f62,f184,f66,f72,f78,f84',
+        retries,
+        timeoutMs,
+      )
+      diff = json?.data?.diff ?? []
+    } catch {
+      diff = []
+    }
+
+    // 批量返回为空且标的 > 1：可能是某个无效 secid 污染整批，降级处理。
+    // 降级分两步：
+    //   1) 逐个请求，找出单只就能查到的标的；
+    //   2) 对单只查不到的标的（如某些 ETF 仅批量接口返回数据），
+    //      尝试与已知成功的标的配对批量请求，仍失败才返回 null。
+    if (diff.length === 0 && uniq.length > 1) {
+      const singleResults = await Promise.all(uniq.map(fetchSingle))
+      const successCompanion = singleResults.find((s) => s.price !== null)?.code ?? null
+      const failedCodes = uniq.filter((code, i) => singleResults[i].price === null)
+      if (successCompanion && failedCodes.length > 0) {
+        for (const code of failedCodes) {
+          try {
+            const json = await fetchJson(
+              'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2' +
+                `&secids=${codeToSecid(successCompanion)},${codeToSecid(code)}` +
+                '&fields=f12,f14,f2,f3,f62,f184,f66,f72,f78,f84',
+              Math.max(1, retries - 2),
+              timeoutMs,
+            )
+            const d = (json?.data?.diff ?? []).find((x) => x.f12 === code)
+            if (d) {
+              const idx = uniq.indexOf(code)
+              singleResults[idx] = {
+                code,
+                name: d.f14 ?? null,
+                price: num(d.f2),
+                changePct: num(d.f3),
+                mainNet: num(d.f62),
+                mainPct: num(d.f184),
+                superLargeNet: num(d.f66),
+                largeNet: num(d.f72),
+                mediumNet: num(d.f78),
+                smallNet: num(d.f84),
+              }
+            }
+          } catch {
+            // 保持单只失败的结果（null）
+          }
+        }
+      }
+      const value = { stocks: singleResults }
+      if (stockCache.size > 200) stockCache.clear()
+      stockCache.set(secids, { at: Date.now(), value })
+      return value
+    }
+
+    const value = { stocks: parseDiff(diff) }
     if (stockCache.size > 200) stockCache.clear()
     stockCache.set(secids, { at: Date.now(), value })
     return value
