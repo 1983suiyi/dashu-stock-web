@@ -24,6 +24,7 @@ import {
 import { IndustryCycleChart } from './components/IndustryCycleChart'
 import { StockValuationChart } from './components/StockValuationChart'
 import { BullBearSection } from './components/BullBearSection'
+import { CapitalFlowLineChart } from './components/CapitalFlowLineChart'
 import { UserMenu } from './auth/UserMenu'
 import { useSession } from './auth/session'
 import { syncSave } from './auth/sync'
@@ -116,6 +117,7 @@ const csvHeaders = [
   'pledgeRatio',
   'operatingCashFlow',
   'parentNetProfit',
+  'deductedNetProfit',
   'isST',
 ]
 
@@ -147,6 +149,8 @@ type HoldingImport = {
   name: string
   weight: number | null
   costPrice: number | null
+  /** 买入日期 YYYY-MM-DD，用于按持有时间确定卖出阈值（方案四） */
+  buyDate: string | null
   source: 'manual' | 'csv'
 }
 
@@ -156,6 +160,9 @@ type HoldingDetail = PortfolioHolding & {
   pb: number | null
   pe: number | null
   costPrice: number | null
+  buyDate: string | null
+  parentNetProfit: number | null
+  operatingCashFlow: number | null
   sourceLabel: string
   weightKnown: boolean
 }
@@ -287,6 +294,47 @@ const parseLooseNumber = (value: string): number | null => {
   return Number.isFinite(parsed) ? parsed : null
 }
 
+/**
+ * 宽松解析日期字符串，支持 2024-01-15 / 2024/1/15 / 2024年1月15日 / 20240115 等格式。
+ * 返回 YYYY-MM-DD 字符串，无法解析时返回 null。
+ */
+const parseLooseDate = (value: string): string | null => {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+
+  // YYYY-MM-DD 或 YYYY/MM/DD 或 YYYY.MM.DD
+  const m = trimmed.match(/(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/)
+  if (m) {
+    const y = Number(m[1])
+    const mo = Number(m[2])
+    const d = Number(m[3])
+    if (y >= 2000 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+    }
+  }
+
+  // 纯数字 YYYYMMDD
+  const pure = trimmed.replace(/\D/g, '')
+  if (pure.length === 8) {
+    const y = Number(pure.slice(0, 4))
+    const mo = Number(pure.slice(4, 6))
+    const d = Number(pure.slice(6, 8))
+    if (y >= 2000 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+    }
+  }
+
+  // ISO Date 解析兜底
+  const iso = new Date(trimmed)
+  if (!Number.isNaN(iso.getTime())) {
+    const y = iso.getFullYear()
+    if (y >= 2000 && y <= 2100) {
+      return `${y}-${String(iso.getMonth() + 1).padStart(2, '0')}-${String(iso.getDate()).padStart(2, '0')}`
+    }
+  }
+  return null
+}
+
 const toRatio = (value: string): number | null => {
   const parsed = parseLooseNumber(value)
   if (parsed === null) return null
@@ -341,6 +389,7 @@ const parseCsv = (text: string): StockRecord[] => {
       pledgeRatio: parseNumberCell(get('pledgeRatio')),
       operatingCashFlow: parseNumberCell(get('operatingCashFlow')),
       parentNetProfit: parseNumberCell(get('parentNetProfit')),
+      deductedNetProfit: parseNumberCell(get('deductedNetProfit')),
       highPrice1y: parseNumberCell(get('highPrice1y')),
       lowPrice1y: parseNumberCell(get('lowPrice1y')),
       lowPrice3y: parseNumberCell(get('lowPrice3y')),
@@ -387,6 +436,14 @@ const parseHoldingsCsv = (text: string): HoldingImport[] => {
     '证券市值',
     '最新市值',
   ])
+  const buyDateIndex = headerIndexOf(headers, [
+    'buydate',
+    '买入日期',
+    '建仓日期',
+    '成交日期',
+    '持股日期',
+    '首次买入',
+  ])
 
   const rawItems = rows
     .slice(1)
@@ -399,6 +456,8 @@ const parseHoldingsCsv = (text: string): HoldingImport[] => {
         costPriceIndex >= 0 ? parseLooseNumber(values[costPriceIndex] ?? '') : null,
       marketValue:
         marketValueIndex >= 0 ? parseLooseNumber(values[marketValueIndex] ?? '') : null,
+      buyDate:
+        buyDateIndex >= 0 ? parseLooseDate(values[buyDateIndex] ?? '') : null,
     }))
     .filter((item) => item.code)
 
@@ -424,6 +483,7 @@ const parseHoldingsCsv = (text: string): HoldingImport[] => {
         ...existing,
         name: existing.name || item.name,
         costPrice: existing.costPrice ?? item.costPrice,
+        buyDate: existing.buyDate ?? item.buyDate,
         weight:
           existing.weight !== null && derivedWeight !== null
             ? existing.weight + derivedWeight
@@ -437,6 +497,7 @@ const parseHoldingsCsv = (text: string): HoldingImport[] => {
       name: item.name,
       weight: derivedWeight,
       costPrice: item.costPrice,
+      buyDate: item.buyDate,
       source: 'csv',
     })
   }
@@ -462,6 +523,12 @@ const gainView = (value: number | null, digits = 0) =>
 const yi = (value: number | null, digits = 0) =>
   value === null ? '—' : (value / 1e8).toFixed(digits)
 
+/** 以「亿」为单位展示金额（元 → 亿元），用于净利润等财报科目 */
+const yiView = (value: number | null | undefined, digits = 2) =>
+  value === null || value === undefined
+    ? '—'
+    : `${(value / 1e8).toFixed(digits)} 亿`
+
 /**
  * 个股 PB 相对「行业 PB 底」的偏离分档：
  * 贴近底部（≤10%）为绿色，偏离 10%~20% 为黄色，≥20% 为红色。
@@ -478,6 +545,144 @@ const pbFloorTitle = (stock: ScoredStock) => {
     return '行业 PB 底缺失，暂无法比较'
   }
   return `距行业 PB 底 +${stock.pbVsFloorPct.toFixed(1)}%（${stock.industry} PB 底 ${stock.industryPbFloor.toFixed(2)}）`
+}
+
+/** 持仓操作建议类型 */
+type HoldingActionType = 'reduce' | 'add' | 'loss' | 'normal' | 'unknown'
+
+type HoldingActionStatus = {
+  type: HoldingActionType
+  /** 徽章文案 */
+  label: string
+  /** 悬浮/辅助说明 */
+  detail: string
+}
+
+/**
+ * 方案四：按持有时间确定减半卖出阈值（默认每年内生+外生价值增加 15%）。
+ * 1年100%、2年130%、3年165%、4年204%、5年250%、6年302%。
+ */
+const schemeFourThreshold = (buyDate: string | null, today: Date): number | null => {
+  if (!buyDate) return null
+  const buy = new Date(buyDate)
+  if (Number.isNaN(buy.getTime())) return null
+  const years = (today.getTime() - buy.getTime()) / (365.25 * 24 * 3600 * 1000)
+  if (years >= 6) return 302
+  if (years >= 5) return 250
+  if (years >= 4) return 204
+  if (years >= 3) return 165
+  if (years >= 2) return 130
+  if (years >= 1) return 100
+  return null
+}
+
+/**
+ * 根据大数投资卖出法则计算持仓操作建议：
+ * - 亏损警告：最新报告期归母净利润为负
+ * - 减仓提醒：涨幅达到方案一(100%)/方案二(按买入PB)/方案四(按持有时间)中的最低阈值
+ * - 补仓提醒：浮亏且当前 PB 低于买入估算 PB 且评分仍达标
+ */
+const computeHoldingAction = (
+  item: HoldingDetail,
+  scoreThreshold: number,
+  today = new Date(),
+): HoldingActionStatus => {
+  // 亏损警告优先（三季报/年报连续亏损则注意）
+  if (item.parentNetProfit !== null && item.parentNetProfit < 0) {
+    return {
+      type: 'loss',
+      label: '亏损警告',
+      detail: '最新报告期归母净利润为负，可考虑在年报前卖出',
+    }
+  }
+
+  if (item.costPrice === null || item.price === null || item.costPrice <= 0 || item.price <= 0) {
+    return {
+      type: 'unknown',
+      label: '数据不足',
+      detail: '缺少成本价或现价，无法计算操作建议',
+    }
+  }
+
+  const gainPct = ((item.price - item.costPrice) / item.costPrice) * 100
+
+  // 估算买入时 PB：PB = 股价/每股净资产，假设每股净资产不变
+  const buyPb =
+    item.pb !== null && item.price > 0 ? item.pb * (item.costPrice / item.price) : null
+
+  // 方案二：根据买入时估值确定卖出比例
+  // 2倍PB买入→涨50%减半；1.5倍PB→涨75%；1倍PB→涨100%
+  let scheme2Threshold = 100
+  if (buyPb !== null) {
+    if (buyPb >= 2) scheme2Threshold = 50
+    else if (buyPb >= 1.5) scheme2Threshold = 75
+    else scheme2Threshold = 100
+  }
+
+  // 方案四：按持有时间
+  const scheme4 = schemeFourThreshold(item.buyDate, today)
+
+  // 减仓阈值取各方案最保守值（方案一 100% 为兜底）
+  const thresholds = [100, scheme2Threshold]
+  if (scheme4 !== null) thresholds.push(scheme4)
+  const reduceThreshold = Math.min(...thresholds)
+
+  if (gainPct >= reduceThreshold) {
+    const sources: string[] = []
+    if (reduceThreshold === scheme2Threshold) sources.push(`方案二(${scheme2Threshold}%)`)
+    if (scheme4 !== null && reduceThreshold === scheme4) sources.push(`方案四(${scheme4}%)`)
+    if (reduceThreshold === 100 && sources.length === 0) sources.push('方案一(100%)')
+    return {
+      type: 'reduce',
+      label: '建议减半卖出',
+      detail: `当前涨幅 ${gainPct.toFixed(1)}% ≥ 阈值 ${reduceThreshold}%（${sources.join('、')}）`,
+    }
+  }
+
+  // 补仓提醒：浮亏 + 估值更便宜 + 评分仍达标
+  if (
+    gainPct < 0 &&
+    buyPb !== null &&
+    item.pb !== null &&
+    item.pb < buyPb &&
+    item.score >= scoreThreshold
+  ) {
+    return {
+      type: 'add',
+      label: '可考虑补仓',
+      detail: `浮亏 ${(-gainPct).toFixed(1)}%，当前 PB ${item.pb.toFixed(2)} 低于买入估算 PB ${buyPb.toFixed(2)}，评分仍达标`,
+    }
+  }
+
+  // 接近阈值的提前提示（达到 80% 阈值时提醒关注）
+  if (gainPct >= reduceThreshold * 0.8) {
+    return {
+      type: 'normal',
+      label: '关注',
+      detail: `当前涨幅 ${gainPct.toFixed(1)}%，距减半卖出阈值 ${reduceThreshold}% 还差 ${(reduceThreshold - gainPct).toFixed(1)}%`,
+    }
+  }
+
+  return {
+    type: 'normal',
+    label: '持有',
+    detail: `当前涨幅 ${gainPct.toFixed(1)}%，减半卖出阈值 ${reduceThreshold}%`,
+  }
+}
+
+const actionBadgeClass = (type: HoldingActionType) => {
+  switch (type) {
+    case 'reduce':
+      return 'action-badge action-reduce'
+    case 'add':
+      return 'action-badge action-add'
+    case 'loss':
+      return 'action-badge action-loss'
+    case 'unknown':
+      return 'action-badge action-unknown'
+    default:
+      return 'action-badge action-normal'
+  }
 }
 
 /** 扫雷四项的结构化结果：资产负债率、商誉、股权质押、经营现金流 */
@@ -542,11 +747,14 @@ const getRiskItems = (stock: ScoredStock): RiskItem[] => {
 
   // 3. 股权质押比例
   if (stock.pledgeRatio !== null) {
+    const dateNote = stock.pledgeDate
+      ? `，数据日期 ${stock.pledgeDate}`
+      : ''
     items.push({
       key: 'pledge',
       label: '股权质押比例',
       value: `${stock.pledgeRatio.toFixed(1)}%`,
-      detail: `全部股东质押合计 / 总股本，阈值 ${MAX_PLEDGE_RATIO}%`,
+      detail: `全部股东质押合计 / 总股本，阈值 ${MAX_PLEDGE_RATIO}%${dateNote}`,
       triggered: stock.pledgeRatio >= MAX_PLEDGE_RATIO,
     })
   } else {
@@ -662,6 +870,9 @@ const INDEX_REFRESH_INTERVAL_MS = 60_000
 /** 资金流向刷新间隔（秒） */
 const CAPITAL_FLOW_REFRESH_MS = 30_000
 
+/** 沪深双创：参与资金总和聚合的指数 code（上证 + 深证 + 创业板） */
+const HSCC_INDEX_CODES = ['000001', '399001', '399006']
+
 type CapitalFlowItem = {
   mainNet: number
   superLargeNet: number
@@ -670,11 +881,31 @@ type CapitalFlowItem = {
   amount: number
 }
 
+type CapitalFlowSeriesPoint = {
+  date: string
+  mainNet: number
+  superLargeNet: number
+  smallNet: number
+}
+
+type IntradayFlowPoint = {
+  time: string
+  mainNet: number
+  superLargeNet: number
+  smallNet: number
+}
+
 type CapitalFlowIndex = {
   code: string
   name: string
+  price: number | null
+  change: number | null
+  changePct: number | null
+  amount: number | null
   today: CapitalFlowItem | null
   yesterday: (CapitalFlowItem & { date: string }) | null
+  series?: CapitalFlowSeriesPoint[]
+  intradaySeries?: IntradayFlowPoint[]
 }
 
 type CapitalFlowTotal = {
@@ -693,6 +924,7 @@ type CapitalFlowPayload = {
 const STOCK_FLOW_REFRESH_MS = 30_000
 /** 「实时行情」页自选分组的本地存储键 */
 const WATCH_GROUPS_KEY = 'dashu-realtime-watchgroups'
+const WATCH_GROUP_DEVICE_ID_KEY = 'dashu-realtime-watch-device-id'
 /** 旧版扁平自选列表的存储键（仅用于迁移） */
 const REALTIME_WATCHLIST_KEY = 'dashu-realtime-watchlist'
 /** 系统分组：收纳尚未分配到命名标签的标的 */
@@ -827,11 +1059,18 @@ const loadWatchGroups = (): WatchGroup[] => {
   ])
 }
 
-const saveWatchGroups = (groups: WatchGroup[]) => {
+const loadWatchGroupDeviceId = () => {
   try {
-    localStorage.setItem(WATCH_GROUPS_KEY, JSON.stringify(groups))
+    const saved = localStorage.getItem(WATCH_GROUP_DEVICE_ID_KEY)
+    if (saved) return saved
+    const created =
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
+    localStorage.setItem(WATCH_GROUP_DEVICE_ID_KEY, created)
+    return created
   } catch {
-    // 写入失败不影响主流程
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
   }
 }
 
@@ -960,6 +1199,7 @@ function App() {
   const [capitalFlowUpdatedAt, setCapitalFlowUpdatedAt] = useState<Date | null>(null)
   // 个股资金流：按分组管理自选股，仅当前分组中的股票会被查询
   const [watchGroups, setWatchGroups] = useState<WatchGroup[]>(() => loadWatchGroups())
+  const [watchGroupDeviceId] = useState(() => loadWatchGroupDeviceId())
   const [activeGroupId, setActiveGroupId] = useState('')
   const [creatingGroup, setCreatingGroup] = useState(false)
   const [newGroupName, setNewGroupName] = useState('')
@@ -1019,6 +1259,7 @@ function App() {
   const [holdingCodeInput, setHoldingCodeInput] = useState('')
   const [holdingWeightInput, setHoldingWeightInput] = useState('')
   const [holdingCostInput, setHoldingCostInput] = useState('')
+  const [holdingDateInput, setHoldingDateInput] = useState('')
   const [cashBalance, setCashBalance] = useState(0)
   const [cashBalanceInput, setCashBalanceInput] = useState('0')
   const [totalAssets, setTotalAssets] = useState<number | null>(null)
@@ -1228,6 +1469,9 @@ function App() {
           pb: stockMatched?.pb ?? null,
           pe: stockMatched?.pe ?? null,
           costPrice: item.costPrice,
+          buyDate: item.buyDate ?? null,
+          parentNetProfit: stockMatched?.parentNetProfit ?? null,
+          operatingCashFlow: stockMatched?.operatingCashFlow ?? null,
           reason: item.source === 'manual' ? '手动添加' : 'CSV 导入',
           sourceLabel: item.source === 'manual' ? '手动添加' : '同花顺/CSV 导入',
         }
@@ -1267,6 +1511,44 @@ function App() {
     () => capitalEvents.reduce((sum, item) => sum + signedCapitalAmount(item), 0),
     [capitalEvents],
   )
+  /** 沪深双创（上证+深证+创业板）资金流总和：按日期/时间聚合三个指数的主力、超大单、小单净流入 */
+  const hsccCapitalFlow = useMemo(() => {
+    const indices = (capitalFlow?.indices ?? []).filter((idx) =>
+      HSCC_INDEX_CODES.includes(idx.code),
+    )
+    const seriesMap = new Map<string, CapitalFlowSeriesPoint>()
+    for (const idx of indices) {
+      for (const p of idx.series ?? []) {
+        const existing = seriesMap.get(p.date)
+        if (existing) {
+          existing.mainNet += p.mainNet
+          existing.superLargeNet += p.superLargeNet
+          existing.smallNet += p.smallNet
+        } else {
+          seriesMap.set(p.date, { ...p })
+        }
+      }
+    }
+    const series = [...seriesMap.values()].sort((a, b) => a.date.localeCompare(b.date))
+
+    const intradayMap = new Map<string, IntradayFlowPoint>()
+    for (const idx of indices) {
+      for (const p of idx.intradaySeries ?? []) {
+        const existing = intradayMap.get(p.time)
+        if (existing) {
+          existing.mainNet += p.mainNet
+          existing.superLargeNet += p.superLargeNet
+          existing.smallNet += p.smallNet
+        } else {
+          intradayMap.set(p.time, { ...p })
+        }
+      }
+    }
+    const intradaySeries = [...intradayMap.values()].sort((a, b) =>
+      a.time.localeCompare(b.time),
+    )
+    return { series, intradaySeries }
+  }, [capitalFlow])
   const holdingWeightedPb = useMemo(
     () =>
       weightedAverage(
@@ -1844,10 +2126,34 @@ function App() {
     return () => window.clearInterval(timer)
   }, [activeView])
 
-  // 自选分组持久化到本地，刷新页面后仍保留
+  // 自选分组持久化：写本地 + 异步同步云端（多设备共享）
   useEffect(() => {
-    saveWatchGroups(watchGroups)
+    syncSave('watchGroups', watchGroups)
   }, [watchGroups])
+
+  useEffect(() => {
+    if (!user?.realtimeEnabled) return
+    const codes = [...new Set(watchGroups.flatMap((group) => group.codes))]
+    let cancelled = false
+    let retryTimer = 0
+    const syncWatchlist = async (attempt = 0) => {
+      const result = await apiSend('/api/realtime-watchlist', 'PUT', {
+        deviceId: watchGroupDeviceId,
+        codes,
+      })
+      if (!cancelled && !result.ok && attempt < 3) {
+        retryTimer = window.setTimeout(
+          () => void syncWatchlist(attempt + 1),
+          1_000 * 2 ** attempt,
+        )
+      }
+    }
+    void syncWatchlist()
+    return () => {
+      cancelled = true
+      window.clearTimeout(retryTimer)
+    }
+  }, [watchGroups, watchGroupDeviceId, user?.id, user?.realtimeEnabled])
 
   // 保证当前分组始终有效（首次进入或删除分组后回退到第一个分组）
   useEffect(() => {
@@ -2262,6 +2568,9 @@ function App() {
     const costPrice = holdingCostInput.trim()
       ? parseLooseNumber(holdingCostInput)
       : null
+    const buyDate = holdingDateInput.trim()
+      ? parseLooseDate(holdingDateInput)
+      : null
     let addWarning = ''
 
     if (!code) {
@@ -2274,6 +2583,10 @@ function App() {
     }
     if (holdingCostInput.trim() && costPrice === null) {
       setWarning('请填写有效的成本价，例如 12.36。')
+      return
+    }
+    if (holdingDateInput.trim() && buyDate === null) {
+      setWarning('请填写有效的买入日期，例如 2024-06-15。')
       return
     }
 
@@ -2320,6 +2633,7 @@ function App() {
           name: matched?.name ?? code,
           weight,
           costPrice,
+          buyDate,
           source: 'manual',
         },
       ]
@@ -2327,6 +2641,7 @@ function App() {
     setHoldingCodeInput('')
     setHoldingWeightInput('')
     setHoldingCostInput('')
+    setHoldingDateInput('')
     setWarning(addWarning)
     setMessage(
       `已添加持仓：${matched?.name ?? code}，持仓占比 ${(weight * 100).toFixed(2)}%，成本价 ${costPrice === null ? '未填写' : costPrice.toFixed(2)}。`,
@@ -2499,6 +2814,9 @@ function App() {
       fixed(
         stock.parentNetProfit === null ? null : stock.parentNetProfit / 1e8,
       ),
+      fixed(
+        stock.deductedNetProfit === null ? null : stock.deductedNetProfit / 1e8,
+      ),
       cash.negative ? '为负' : fixed(cash.ratio),
       stock.eligible ? '通过' : '未通过',
       stock.notes.join(' / '),
@@ -2538,6 +2856,7 @@ function App() {
           '股权质押比例(%)',
           '经营活动现金流(亿)',
           '归母净利润(亿)',
+          '扣非净利润(亿)',
           '现金含量',
           '是否通过',
           '风险提示',
@@ -2559,6 +2878,7 @@ function App() {
         item.weightKnown ? (item.targetWeight * 100).toFixed(2) : '',
         fixed(item.costPrice),
         fixed(item.price),
+        item.buyDate ?? '',
         item.sourceLabel,
       ]
     })
@@ -2575,6 +2895,7 @@ function App() {
           '持仓占比(%)',
           '成本价',
           '现价',
+          '买入日期',
           '来源',
         ],
         rows,
@@ -2836,7 +3157,62 @@ function App() {
           <p className="muted">今日休市，无实时资金流向数据。</p>
         ) : (
           <>
-            {/* 全市场合计 */}
+            {/* 同花顺风格：主要指数行情卡片横排 */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(4, 1fr)',
+                gap: '12px',
+                marginBottom: '16px',
+              }}
+            >
+              {capitalFlow.indices.map((idx) => {
+                  const isUp = (idx.changePct ?? 0) > 0
+                  const isDown = (idx.changePct ?? 0) < 0
+                  const color = isUp ? '#ef4444' : isDown ? '#22c55e' : 'inherit'
+                  const amountYi = idx.amount != null ? idx.amount / 1e8 : null
+                  return (
+                    <div
+                      key={idx.code}
+                      style={{
+                        background: 'rgba(255,255,255,0.03)',
+                        border: '1px solid rgba(255,255,255,0.08)',
+                        borderRadius: '10px',
+                        padding: '14px 16px',
+                      }}
+                    >
+                      <div style={{ fontSize: '13px', opacity: 0.7, marginBottom: '6px' }}>
+                        {idx.name}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: '28px',
+                          fontWeight: 700,
+                          color,
+                          lineHeight: 1.2,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {idx.price != null ? idx.price.toFixed(2) : '—'}
+                      </div>
+                      <div style={{ fontSize: '13px', color, marginTop: '4px', fontVariantNumeric: 'tabular-nums' }}>
+                        {idx.change != null
+                          ? `${idx.change > 0 ? '+' : ''}${idx.change.toFixed(2)}`
+                          : '—'}
+                        {'  '}
+                        {idx.changePct != null
+                          ? `${idx.changePct > 0 ? '+' : ''}${idx.changePct.toFixed(2)}%`
+                          : '—'}
+                      </div>
+                      <div style={{ fontSize: '12px', opacity: 0.5, marginTop: '6px' }}>
+                        成交额 {amountYi != null ? `${amountYi.toFixed(0)}亿` : '—'}
+                      </div>
+                    </div>
+                  )
+                })}
+            </div>
+
+            {/* 沪深两市合计（上证+深证） */}
             {(() => {
               const total = capitalFlow.marketTotal
               const totalDims: { label: string; today: number | null; yest: number | null; yestDate: string; highlight?: boolean; isAmount?: boolean }[] = [
@@ -2857,7 +3233,7 @@ function App() {
                   }}
                 >
                   <div style={{ fontWeight: 700, marginBottom: '10px', fontSize: '15px', color: '#60a5fa' }}>
-                    全市场合计（上证+深证+创业板+沪深300）
+                    沪深两市（上证+深证）
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '16px' }}>
                     {totalDims.map((d) => {
@@ -2925,18 +3301,56 @@ function App() {
               )
             })()}
 
+            {/* 指数 K 线图：支持切换查看各指数近 60 日走势 + 成交量 */}
+            <div
+              style={{
+                background: 'rgba(255,255,255,0.03)',
+                border: '1px solid rgba(255,255,255,0.08)',
+                borderRadius: '10px',
+                padding: '14px 16px',
+                marginBottom: '12px',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: '10px',
+                  flexWrap: 'wrap',
+                  gap: '8px',
+                }}
+              >
+                <div style={{ fontWeight: 700, fontSize: '15px', color: '#93c5fd' }}>
+                  沪深双创资金趋势
+                  <span style={{ fontWeight: 400, fontSize: '12px', opacity: 0.6, marginLeft: '8px' }}>
+                    上证 + 深证 + 创业板 主力 / 超大单 / 小单净流入
+                  </span>
+                </div>
+              </div>
+              {hsccCapitalFlow.series.length > 0 || hsccCapitalFlow.intradaySeries.length > 0 ? (
+                <CapitalFlowLineChart
+                  series={hsccCapitalFlow.series}
+                  intradaySeries={hsccCapitalFlow.intradaySeries}
+                  height={260}
+                />
+              ) : (
+                <p className="muted" style={{ margin: '12px 0' }}>暂无资金流数据。</p>
+              )}
+            </div>
+
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(4, 1fr)',
+                gridTemplateColumns: 'repeat(2, 1fr)',
                 gap: '12px',
               }}
             >
             {capitalFlow.indices.map((idx) => {
-              const dims: { label: string; today: number | null; yest: number | null }[] = [
-                { label: '主力净流入', today: idx.today?.mainNet ?? null, yest: idx.yesterday?.mainNet ?? null },
-                { label: '超大单', today: idx.today?.superLargeNet ?? null, yest: idx.yesterday?.superLargeNet ?? null },
-                { label: '小单(散户)', today: idx.today?.smallNet ?? null, yest: idx.yesterday?.smallNet ?? null },
+              const dims: { label: string; today: number | null }[] = [
+                { label: '主力', today: idx.today?.mainNet ?? null },
+                { label: '超大单', today: idx.today?.superLargeNet ?? null },
+                { label: '小单', today: idx.today?.smallNet ?? null },
               ]
               return (
                 <div
@@ -2948,55 +3362,37 @@ function App() {
                     border: '1px solid rgba(255,255,255,0.08)',
                   }}
                 >
-                  <div style={{ fontWeight: 600, marginBottom: '8px', fontSize: '14px' }}>
-                    {idx.name}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '8px' }}>
+                    <div style={{ fontWeight: 600, fontSize: '14px' }}>
+                      {idx.name}
+                    </div>
+                    <div style={{ display: 'flex', gap: '10px', fontSize: '11px' }}>
+                      {dims.map((d) => {
+                        const todayYi = d.today !== null ? d.today / 1e8 : null
+                        const color =
+                          todayYi !== null
+                            ? todayYi > 0
+                              ? '#ef4444'
+                              : todayYi < 0
+                                ? '#22c55e'
+                                : 'inherit'
+                            : 'inherit'
+                        return (
+                          <span key={d.label} style={{ opacity: 0.85 }}>
+                            {d.label}{' '}
+                            <span style={{ color, fontWeight: 600 }}>
+                              {todayYi !== null ? `${todayYi > 0 ? '+' : ''}${todayYi.toFixed(1)}亿` : '—'}
+                            </span>
+                          </span>
+                        )
+                      })}
+                    </div>
                   </div>
-                  {dims.map((d) => {
-                    const todayYi = d.today !== null ? d.today / 1e8 : null
-                    const yestYi = d.yest !== null ? d.yest / 1e8 : null
-                    const diff =
-                      todayYi !== null && yestYi !== null ? todayYi - yestYi : null
-                    const todayColor =
-                      todayYi !== null
-                        ? todayYi > 0
-                          ? '#ef4444'
-                          : todayYi < 0
-                            ? '#22c55e'
-                            : 'inherit'
-                        : 'inherit'
-                    const diffColor =
-                      diff !== null
-                        ? diff > 0
-                          ? '#ef4444'
-                          : diff < 0
-                            ? '#22c55e'
-                            : 'inherit'
-                        : 'inherit'
-                    return (
-                      <div
-                        key={d.label}
-                        style={{
-                          marginBottom: '6px',
-                          fontSize: '12px',
-                          lineHeight: '1.5',
-                        }}
-                      >
-                        <div style={{ opacity: 0.7 }}>{d.label}</div>
-                        <div style={{ color: todayColor, fontWeight: 500 }}>
-                          {todayYi !== null
-                            ? `${todayYi > 0 ? '+' : ''}${todayYi.toFixed(2)}亿`
-                            : '—'}
-                        </div>
-                        {diff !== null && (
-                          <div style={{ color: diffColor, fontSize: '11px' }}>
-                            {diff > 0 ? '↑' : diff < 0 ? '↓' : '→'}{' '}
-                            {Math.abs(diff).toFixed(2)}亿
-                            {idx.yesterday ? `（昨${idx.yesterday.date.slice(5)}）` : ''}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
+                  <CapitalFlowLineChart
+                    series={idx.series ?? []}
+                    intradaySeries={idx.intradaySeries ?? []}
+                    height={170}
+                  />
                 </div>
               )
             })}
@@ -3805,6 +4201,8 @@ function App() {
                 </span>
                 <span>一年内低点 {show(selectedStock.lowPrice1y)}</span>
                 <span>三年内低点 {show(selectedStock.lowPrice3y)}</span>
+                <span>归母净利润 {yiView(selectedStock.parentNetProfit)}</span>
+                <span>扣非净利润 {yiView(selectedStock.deductedNetProfit)}</span>
               </div>
               {(() => {
                 const riskItems = getRiskItems(selectedStock)
@@ -4235,6 +4633,14 @@ function App() {
             placeholder="例如 12.36"
           />
         </label>
+        <label className="inline-search">
+          <span>买入日期</span>
+          <input
+            value={holdingDateInput}
+            onChange={(event) => setHoldingDateInput(event.target.value)}
+            placeholder="例如 2024-06-15（选填）"
+          />
+        </label>
         <button type="button" onClick={handleAddHolding}>
           添加持仓
         </button>
@@ -4254,6 +4660,9 @@ function App() {
       <p className="helper-text">
         支持直接导入同花顺/通用 CSV。优先识别“持仓占比/仓位/权重”和“成本价/买入价/成交均价”；若缺少占比但存在“市值/持仓市值”，则会按市值自动折算持仓占比。
       </p>
+      <p className="helper-text">
+        操作建议依据大数投资卖出法则：方案一（一年内上涨 100% 减半）、方案二（按买入时 PB 确定涨幅阈值：2PB→50%、1.5PB→75%、1PB→100%）、方案四（按持有时间：1 年 100%、2 年 130%、3 年 165%…）；补仓提醒需满足浮亏且当前 PB 低于买入估算 PB 且评分仍达标；最新报告期归母净利润为负时提示亏损警告。
+      </p>
       <div className="table-wrap">
         <table>
           <thead>
@@ -4267,12 +4676,14 @@ function App() {
               <th>持仓占比</th>
               <th>成本价</th>
               <th>现价</th>
+              <th>操作建议</th>
               <th>来源</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
             {holdingDetails.map((item) => {
+              const action = computeHoldingAction(item, config.scoreThreshold)
               return (
                 <tr key={item.code}>
                   <td>{item.code}</td>
@@ -4284,6 +4695,18 @@ function App() {
                   <td>{item.weightKnown ? `${(item.targetWeight * 100).toFixed(2)}%` : '—'}</td>
                   <td>{show(item.costPrice)}</td>
                   <td>{show(item.price)}</td>
+                  <td>
+                    <div className="risk-popover action-popover">
+                      <span
+                        className={actionBadgeClass(action.type)}
+                      >
+                        {action.label}
+                      </span>
+                      <div className="risk-bubble action-bubble">
+                        {action.detail}
+                      </div>
+                    </div>
+                  </td>
                   <td>{item.sourceLabel}</td>
                   <td>
                     <button
@@ -4299,7 +4722,7 @@ function App() {
             })}
             {holdingDetails.length === 0 && (
               <tr>
-                <td colSpan={11}>
+                <td colSpan={12}>
                   暂无持仓数据。请手动添加，或导入同花顺导出的持仓 CSV。
                 </td>
               </tr>

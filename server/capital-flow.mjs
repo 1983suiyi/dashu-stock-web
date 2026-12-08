@@ -14,7 +14,6 @@
  * }
  * 个股返回结构：{ stocks: [{ code, name, price, changePct, mainNet, mainPct, superLargeNet, largeNet, mediumNet, smallNet }] }
  */
-import https from 'node:https'
 
 const INDICES = [
   { secid: '1.000001', code: '000001', name: '上证指数' },
@@ -23,55 +22,77 @@ const INDICES = [
   { secid: '1.000300', code: '000300', name: '沪深300' },
 ]
 
+/** 上游单次请求超时（毫秒） */
+const UPSTREAM_TIMEOUT_MS = 3_000
+/** 单个上游逻辑请求的总预算（含重试与退避），避免上游故障时退避累积到数十秒 */
+const UPSTREAM_BUDGET_MS = 3_500
+/** 重试退避：基数 × 尝试次数，封顶 1.5s */
+const RETRY_BACKOFF_BASE_MS = 300
+const RETRY_BACKOFF_MAX_MS = 1_000
+
 const CACHE_TTL_MS = 30_000
 let cache = null
+let capitalFlowInFlight = null
+
+/** 历史资金流缓存：push2his 接口不稳定，失败时回退到最近一次成功结果，避免"与昨日对比"消失 */
+const historyCache = new Map() // secid -> { latestDate, today, yesterday, series }
+
+/** 分时资金流缓存：仅缓存当日数据，下一个交易日自动失效 */
+const intradayCache = new Map() // secid -> { date, series }
+/** 分时资金流聚合粒度（分钟） */
+const INTRADAY_AGGREGATE_MINUTES = 5
 
 /** 个股资金流缓存：按查询的股票组合缓存，TTL 与大盘一致 */
 const stockCache = new Map()
+const stockInFlight = new Map()
 /** 单次最多查询的股票数，避免上游限流 */
 const MAX_STOCK_QUERY = 50
 /** 股票名称搜索缓存，减少重复访问上游 */
 const stockSearchCache = new Map()
+const directionInFlight = new Map()
 
-const fetchJson = async (url, retries = 2) => {
+const fetchJson = async (
+  url,
+  retries = 2,
+  timeoutMs = UPSTREAM_TIMEOUT_MS,
+  budgetMs = UPSTREAM_BUDGET_MS,
+) => {
+  // 总预算：无论重试多少次，整个逻辑请求的耗时都不超过 budgetMs，避免上游故障时长时间挂起
+  const deadline = Date.now() + budgetMs
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error(`上游请求超出总预算 ${budgetMs}ms`)
     try {
-      return await new Promise((resolve, reject) => {
-        https
-          .get(url, {
-            headers: {
-              'User-Agent': 'Mozilla/5.0',
-              Referer: 'https://data.eastmoney.com/',
-            },
-          })
-          .on('error', reject)
-          .on('response', (res) => {
-            let data = ''
-            res.on('data', (c) => (data += c))
-            res.on('end', () => {
-              try {
-                resolve(JSON.parse(data))
-              } catch (e) {
-                reject(e)
-              }
-            })
-          })
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, remaining))
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+          Referer: 'https://data.eastmoney.com/',
+        },
+        signal: controller.signal,
       })
+      clearTimeout(timer)
+      return await res.json()
     } catch (err) {
       if (attempt === retries) throw err
-      await new Promise((r) => setTimeout(r, 800 * (attempt + 1)))
+      const backoff = Math.min(RETRY_BACKOFF_BASE_MS * (attempt + 1), RETRY_BACKOFF_MAX_MS)
+      const wait = Math.min(backoff, deadline - Date.now())
+      if (wait <= 0) throw err
+      await new Promise((r) => setTimeout(r, wait))
     }
   }
 }
 
 /** 实时资金流：一次请求拉 4 个指数（东方财富） */
-const fetchRealtime = async () => {
+const fetchRealtime = async ({ retries = 6, timeoutMs = 4_000 } = {}) => {
   const secids = INDICES.map((i) => i.secid).join(',')
   const url =
     'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2' +
     `&secids=${secids}` +
     '&fields=f12,f14,f62,f66,f84'
-  const json = await fetchJson(url, 4)
+  // push2 实时接口间歇性断连，给更宽松的预算支持多次重试
+  const json = await fetchJson(url, retries, timeoutMs, 15_000)
   const diff = json?.data?.diff ?? []
   const map = new Map(diff.map((d) => [d.f12, d]))
   return INDICES.map((idx) => {
@@ -88,30 +109,42 @@ const fetchRealtime = async () => {
   })
 }
 
-/** 实时成交额：腾讯接口，一次拉上证+深证（稳定，不依赖东财） */
-const fetchAmountRealtime = async () => {
-  const url = 'https://qt.gtimg.cn/q=sh000001,sz399001'
-  const text = await new Promise((resolve, reject) => {
-    https
-      .get(url, { headers: { 'User-Agent': 'Mozilla/5.0' } })
-      .on('error', reject)
-      .on('response', (res) => {
-        let data = ''
-        res.on('data', (c) => (data += c))
-        res.on('end', () => resolve(data))
-      })
+/** 实时指数行情：腾讯接口，一次拉上证+深证+创业板+沪深300（稳定，不依赖东财）。
+ *  返回：{ code -> { price, change, changePct, amount } }，amount 单位为元。
+ */
+const fetchAmountRealtime = async ({ timeoutMs = 8_000 } = {}) => {
+  const url = 'https://qt.gtimg.cn/q=sh000001,sz399001,sz399006,sh000300'
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: controller.signal,
   })
-  // 解析：v_sh000001="1~上证指数~000001~...~成交额(万元)~..."
-  const result = { sh: 0, sz: 0 }
+  clearTimeout(timer)
+  const text = await res.text()
+  // 腾讯字段：parts[3]=现价, parts[31]=涨跌额, parts[32]=涨跌幅(%), parts[37]=成交额(万元)
+  // 同时提取 code 与名称
+  const result = {}
   const lines = text.split(';').filter((l) => l.trim())
   for (const line of lines) {
-    const m = line.match(/v_(sh|sz)\d+="(.*)"/)
+    const m = line.match(/v_(?:sh|sz)(\d+)="(.*)"/)
     if (!m) continue
+    const code = m[1]
     const parts = m[2].split('~')
-    const amountWan = Number(parts[37] ?? 0) // 成交额（万元）
-    if (m[1] === 'sh') result.sh = amountWan * 1e4 // 万元 → 元
-    else if (m[1] === 'sz') result.sz = amountWan * 1e4
+    const price = Number(parts[3] ?? 0) || null
+    const change = Number(parts[31] ?? 0) || null
+    const changePct = Number(parts[32] ?? 0) || null
+    const amountWan = Number(parts[37] ?? 0)
+    result[code] = {
+      price: price && price > 0 ? price : null,
+      change: change !== null ? change : null,
+      changePct: changePct !== null ? changePct : null,
+      amount: amountWan * 1e4, // 万元 → 元
+    }
   }
+  // 兼容旧用法：保留 sh/sz 合计成交额
+  result.sh = (result['000001']?.amount ?? 0)
+  result.sz = (result['399001']?.amount ?? 0)
   return result
 }
 
@@ -134,7 +167,7 @@ const recentDates = (n) => {
  * 用于与同花顺「较昨」口径一致（同时段对比）。
  * 失败时返回 null，降级到日K线全天对比。
  */
-const fetchAmountTrend = async (secid) => {
+const fetchAmountTrend = async (secid, { retries = 6, timeoutMs } = {}) => {
   const url =
     'https://push2his.eastmoney.com/api/qt/stock/trends2/get' +
     `?secid=${secid}` +
@@ -143,7 +176,7 @@ const fetchAmountTrend = async (secid) => {
     '&iscr=0&ndays=2'
   let json
   try {
-    json = await fetchJson(url, 6)
+    json = await fetchJson(url, retries, timeoutMs)
   } catch {
     return null
   }
@@ -170,7 +203,7 @@ const fetchAmountTrend = async (secid) => {
 
 /** 历史成交额：取最近 8 个交易日，按日期匹配上一交易日。
  *  作为分时接口的降级方案，返回全天成交额。 */
-const fetchAmountHistory = async (secid) => {
+const fetchAmountHistory = async (secid, { retries = 8, timeoutMs } = {}) => {
   const url =
     'https://push2his.eastmoney.com/api/qt/stock/kline/get' +
     '?klt=101&fqt=1&lmt=8&end=20500101' +
@@ -179,7 +212,7 @@ const fetchAmountHistory = async (secid) => {
     `&secid=${secid}`
   let json
   try {
-    json = await fetchJson(url, 8)
+    json = await fetchJson(url, retries, timeoutMs)
   } catch {
     return { yesterday: null }
   }
@@ -209,39 +242,115 @@ const fetchAmountHistory = async (secid) => {
  * 历史资金流：取最近 8 个交易日，按日期匹配上一交易日。
  * 最新日期用于判断今日是否交易日，避免额外请求。
  */
-const fetchHistory = async (secid) => {
+/** 资金流历史天数：用于曲线图展示近 N 个交易日 */
+const FLOW_HISTORY_LIMIT = 30
+
+const fetchHistory = async (secid, { retries = 6, timeoutMs = 4_000 } = {}) => {
   const url =
     'https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get' +
-    '?lmt=8&klt=101&fields1=f1,f2,f3,f7' +
-    '&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65' +
+    `?lmt=${FLOW_HISTORY_LIMIT}&klt=101&fields1=f1,f2,f3,f7` +
+    '&fields2=f51,f52,f53,f54,f55,f56' +
     `&secid=${secid}`
-  const json = await fetchJson(url, 6)
-  const klines = json?.data?.klines ?? []
-  const map = new Map()
-  for (const line of klines) {
-    if (!line) continue
-    const parts = line.split(',')
-    // 字段顺序：日期,主力,超大单,大单,中单,小单,主力净比,...
-    map.set(parts[0], {
-      date: parts[0],
-      mainNet: Number(parts[1] ?? 0),
-      superLargeNet: Number(parts[2] ?? 0),
-      smallNet: Number(parts[5] ?? 0),
-    })
+  try {
+    // 历史接口不稳定且并发时易超时，给更宽松的预算
+    const json = await fetchJson(url, retries, timeoutMs, 12_000)
+    const klines = json?.data?.klines ?? []
+    if (!klines.length) throw new Error('empty history')
+    const map = new Map()
+    for (const line of klines) {
+      if (!line) continue
+      const parts = line.split(',')
+      // 字段顺序（东方财富 fflow daykline）：日期,主力(f52),小单(f53),中单(f54),大单(f55),超大单(f56),主力净比,...
+      map.set(parts[0], {
+        date: parts[0],
+        mainNet: Number(parts[1] ?? 0),
+        smallNet: Number(parts[2] ?? 0),
+        superLargeNet: Number(parts[5] ?? 0),
+      })
+    }
+    const sorted = [...map.keys()].sort()
+    const latestDate = sorted.length ? sorted[sorted.length - 1] : ''
+    // 按日期找上一交易日，跳过周末和休市日
+    const [today, yesterday] = recentDates(2)
+    const findPrev = (dateStr) => {
+      if (map.has(dateStr)) return map.get(dateStr)
+      const prev = sorted.slice().reverse().find((k) => k < dateStr)
+      return prev ? map.get(prev) : null
+    }
+    // 完整历史序列（按日期升序），供前端绘制资金流曲线图
+    const series = sorted.map((date) => map.get(date))
+    const result = {
+      latestDate,
+      today: map.has(today) ? map.get(today) : null,
+      yesterday: findPrev(yesterday),
+      series,
+    }
+    // 成功则更新缓存，供后续失败时回退
+    historyCache.set(secid, result)
+    return result
+  } catch {
+    // push2his 接口不稳定时，回退到最近一次成功的历史数据；
+    // 旧缓存可能不含 series 字段，补齐为空数组以保证前端兼容。
+    const cached = historyCache.get(secid)
+    if (cached) {
+      if (!Array.isArray(cached.series)) cached.series = []
+      return cached
+    }
+    return { latestDate: '', today: null, yesterday: null, series: [] }
   }
-  const sorted = [...map.keys()].sort()
-  const latestDate = sorted.length ? sorted[sorted.length - 1] : ''
-  // 按日期找上一交易日，跳过周末和休市日
-  const [today, yesterday] = recentDates(2)
-  const findPrev = (dateStr) => {
-    if (map.has(dateStr)) return map.get(dateStr)
-    const prev = sorted.slice().reverse().find((k) => k < dateStr)
-    return prev ? map.get(prev) : null
-  }
-  return {
-    latestDate,
-    today: map.has(today) ? map.get(today) : null,
-    yesterday: findPrev(yesterday),
+}
+
+/**
+ * 分时资金流：取当日 1 分钟级累计净流入，聚合为 5 分钟粒度。
+ * 资金流为累计值（从开盘到当前时刻），5 分钟聚合取每 5 分钟末的累计值。
+ */
+const fetchIntradayFlow = async (secid, { retries = 6, timeoutMs = 4_000 } = {}) => {
+  const todayStr = new Date().toISOString().slice(0, 10)
+  // 缓存命中且为当日数据则直接返回
+  const cached = intradayCache.get(secid)
+  if (cached && cached.date === todayStr) return cached.series
+
+  const url =
+    'https://push2.eastmoney.com/api/qt/stock/fflow/kline/get' +
+    '?klt=1&lmt=240&fields1=f1,f2,f3,f7' +
+    '&fields2=f51,f52,f53,f54,f55,f56' +
+    `&secid=${secid}`
+  try {
+    // 分时接口与实时接口同域，并发时也可能超时，给更宽松的预算
+    const json = await fetchJson(url, retries, timeoutMs, 12_000)
+    const klines = json?.data?.klines ?? []
+    if (!klines.length) return []
+
+    // 解析 1 分钟数据，按 5 分钟聚合（取每 5 分钟末的累计值）
+    const buckets = new Map() // "HH:MM" -> { time, mainNet, smallNet, superLargeNet }
+    for (const line of klines) {
+      if (!line) continue
+      const parts = line.split(',')
+      // "2026-12-01 09:31" -> time = "09:31"
+      const datetime = parts[0] ?? ''
+      const time = datetime.slice(11, 16) // HH:MM
+      if (!time) continue
+      const [hh, mm] = time.split(':').map(Number)
+      // 向下取整到 5 分钟边界：09:31 -> 09:30, 09:35 -> 09:35
+      const bucketMm = Math.floor(mm / INTRADAY_AGGREGATE_MINUTES) * INTRADAY_AGGREGATE_MINUTES
+      const bucketKey = `${String(hh).padStart(2, '0')}:${String(bucketMm).padStart(2, '0')}`
+      const point = {
+        time: bucketKey,
+        mainNet: Number(parts[1] ?? 0),
+        smallNet: Number(parts[2] ?? 0),
+        superLargeNet: Number(parts[5] ?? 0),
+      }
+      // 同一 5 分钟桶内，取最后一条（即最新累计值）
+      buckets.set(bucketKey, point)
+    }
+    // 按时间升序排列
+    const series = [...buckets.values()].sort((a, b) => a.time.localeCompare(b.time))
+    intradayCache.set(secid, { date: todayStr, series })
+    return series
+  } catch {
+    // 失败时返回缓存（若为当日），否则空数组
+    if (cached && cached.date === todayStr) return cached.series
+    return []
   }
 }
 
@@ -264,12 +373,8 @@ const isTodayTradingDay = (latestDate) => {
   return latestDate === todayStr || latestDate === yesterdayStr
 }
 
-export const queryCapitalFlow = async () => {
-  if (cache && Date.now() - cache.at < CACHE_TTL_MS) {
-    return cache.value
-  }
-
-  // 实时资金流 + 资金流历史（4指数） + 实时成交额（腾讯） + 成交额分时（上证+深证） + 成交额历史（降级）并发拉取，各自独立降级
+const loadCapitalFlow = async ({ retries, timeoutMs } = {}) => {
+  // 实时资金流 + 资金流历史 + 成交额并发拉取，各自独立降级。
   const safe = async (p, fallback) => {
     try {
       return await p
@@ -277,25 +382,44 @@ export const queryCapitalFlow = async () => {
       return fallback
     }
   }
-  // 成交额只需上证(0)+深证(1)，对应沪深两市
   const amountIndices = INDICES.slice(0, 2)
-  const [todayListRaw, historyList, amountRealtime, amountTrendList, amountHistoryList] =
-    await Promise.all([
-      safe(fetchRealtime(), []),
-      safe(
-        Promise.all(INDICES.map((idx) => fetchHistory(idx.secid))),
-        INDICES.map(() => ({ latestDate: '', yesterday: null })),
+  // fetchAmountHistory 是分时成交额的降级方案，单独加 1s 短超时，不阻塞主请求
+  const amountHistoryPromise = Promise.all(
+    amountIndices.map((idx) =>
+      Promise.race([
+        fetchAmountHistory(idx.secid, { retries: 1, timeoutMs: 1_000 }),
+        new Promise((resolve) => setTimeout(() => resolve({ yesterday: null }), 1_000)),
+      ]),
+    ),
+  ).catch(() => amountIndices.map(() => ({ yesterday: null })))
+  const [todayListRaw, historyList, amountRealtime, amountTrendList, intradayList] = await Promise.all([
+    safe(fetchRealtime({ retries, timeoutMs }), []),
+    // 每个指数的历史数据独立降级：fetchHistory 内部已有缓存回退，
+    // 再用 allSettled 确保单个指数异常不影响其他指数
+    Promise.allSettled(
+      INDICES.map((idx) => fetchHistory(idx.secid, { retries, timeoutMs })),
+    ).then((results) =>
+      results.map((r) =>
+        r.status === 'fulfilled'
+          ? r.value
+          : { latestDate: '', today: null, yesterday: null, series: [] },
       ),
-      safe(fetchAmountRealtime(), { sh: 0, sz: 0 }),
-      safe(
-        Promise.all(amountIndices.map((idx) => fetchAmountTrend(idx.secid))),
-        amountIndices.map(() => null),
+    ),
+    safe(fetchAmountRealtime({ timeoutMs }), { sh: 0, sz: 0 }),
+    safe(
+      Promise.all(
+        amountIndices.map((idx) =>
+          fetchAmountTrend(idx.secid, { retries, timeoutMs }),
+        ),
       ),
-      safe(
-        Promise.all(amountIndices.map((idx) => fetchAmountHistory(idx.secid))),
-        amountIndices.map(() => ({ yesterday: null })),
-      ),
-    ])
+      amountIndices.map(() => null),
+    ),
+    // 分时资金流（5 分钟粒度）：独立降级，单个失败不影响其他
+    Promise.allSettled(
+      INDICES.map((idx) => fetchIntradayFlow(idx.secid, { retries, timeoutMs })),
+    ).then((results) => results.map((r) => (r.status === 'fulfilled' ? r.value : []))),
+  ])
+  const amountHistoryList = await amountHistoryPromise
 
   // 判断今日是否交易日：优先用历史最新日期；若历史接口失败但实时有数据，也视为交易日
   const tradingDay =
@@ -303,79 +427,101 @@ export const queryCapitalFlow = async () => {
     (todayListRaw.length > 0 && todayListRaw.some((t) => t.mainNet !== 0)) ||
     amountRealtime.sh > 0 ||
     amountRealtime.sz > 0
-  const todayList = tradingDay ? todayListRaw : []
-
   const yesterdayList = historyList.map((h) => h.yesterday)
   const todayHistoryList = historyList.map((h) => h.today)
   const amountYesterdayList = amountHistoryList.map((h) => h.yesterday)
 
-  // 今日成交额：优先用分时接口（与昨日同时段口径一致）；失败则用腾讯实时
   const trendToday = amountTrendList.reduce((s, t) => s + (t?.todayAmount || 0), 0)
   const trendYesterday = amountTrendList.reduce((s, t) => s + (t?.yesterdayAmount || 0), 0)
-  const todayAmount = trendToday > 0 ? trendToday : amountRealtime.sh + amountRealtime.sz
-  // 昨日成交额：优先用分时「昨日截至当前时间」（与同花顺同时段对比一致）；失败则用日K线昨日全天；均失败则 null
-  const yesterdayAmount =
-    trendYesterday > 0
-      ? trendYesterday
-      : (amountYesterdayList[0]?.amount != null && amountYesterdayList[1]?.amount != null)
-        ? Number(amountYesterdayList[0].amount) + Number(amountYesterdayList[1].amount)
-        : null
+  // 成交额优先使用腾讯实时接口（稳定、口径为沪深全市场），
+  // push2his 分时接口不稳定且深证成指仅含成分股，作为降级方案。
+  const realtimeAmount = amountRealtime.sh + amountRealtime.sz
+  const todayAmount = realtimeAmount > 0 ? realtimeAmount : trendToday
+  // 昨日成交额优先用日K线全天口径，其次才用分时同时段对比。
+  const historyYesterdayAmount =
+    amountYesterdayList[0]?.amount != null && amountYesterdayList[1]?.amount != null
+      ? Number(amountYesterdayList[0].amount) + Number(amountYesterdayList[1].amount)
+      : null
+  const yesterdayAmount = historyYesterdayAmount ?? (trendYesterday > 0 ? trendYesterday : null)
 
-  // 今日资金流：优先用实时接口；实时失败时用历史日K线的今日数据兜底（收盘后实时接口常不可用）
-  const todayFlowList = todayListRaw.map((t, i) => t || todayHistoryList[i] || null)
-  const hasTodayFlow = todayFlowList.some((t) => t !== null)
+  // 今日资金流优先级：实时接口 > 历史日线今日 > 分时最后一个点（实时接口间歇性失败时的降级）
+  // 注意：必须基于 INDICES 遍历，不能基于 todayListRaw（实时接口失败时为空数组，会导致 todayFlowList 也为空）
+  const todayFlowList = INDICES.map((_, i) => {
+    const t = todayListRaw[i]
+    if (t) return t
+    if (todayHistoryList[i]) return todayHistoryList[i]
+    const intraday = intradayList[i]
+    if (Array.isArray(intraday) && intraday.length > 0) {
+      const last = intraday[intraday.length - 1]
+      return { mainNet: last.mainNet, superLargeNet: last.superLargeNet, smallNet: last.smallNet }
+    }
+    return null
+  })
 
-  const indices = INDICES.map((idx, i) => ({
-    code: idx.code,
-    name: idx.name,
-    today: tradingDay && todayFlowList[i]
-      ? {
-          mainNet: todayFlowList[i].mainNet,
-          superLargeNet: todayFlowList[i].superLargeNet,
-          smallNet: todayFlowList[i].smallNet,
-        }
-      : null,
-    yesterday: yesterdayList[i]
-      ? {
-          date: yesterdayList[i].date,
-          mainNet: yesterdayList[i].mainNet,
-          superLargeNet: yesterdayList[i].superLargeNet,
-          smallNet: yesterdayList[i].smallNet,
-        }
-      : null,
-  }))
+  const indices = INDICES.map((idx, i) => {
+    const quote = amountRealtime[idx.code] ?? {}
+    return {
+      code: idx.code,
+      name: idx.name,
+      price: quote.price ?? null,
+      change: quote.change ?? null,
+      changePct: quote.changePct ?? null,
+      amount: quote.amount ?? null,
+      today: tradingDay && todayFlowList[i]
+        ? {
+            mainNet: todayFlowList[i].mainNet,
+            superLargeNet: todayFlowList[i].superLargeNet,
+            smallNet: todayFlowList[i].smallNet,
+          }
+        : null,
+      yesterday: yesterdayList[i]
+        ? {
+            date: yesterdayList[i].date,
+            mainNet: yesterdayList[i].mainNet,
+            superLargeNet: yesterdayList[i].superLargeNet,
+            smallNet: yesterdayList[i].smallNet,
+          }
+        : null,
+      // 近 N 个交易日资金流序列，供前端绘制曲线图
+      series: Array.isArray(historyList[i]?.series) ? historyList[i].series : [],
+      // 当日 5 分钟级资金流序列，供前端绘制分时图
+      intradaySeries: Array.isArray(intradayList[i]) ? intradayList[i] : [],
+    }
+  })
 
-  // 全市场合计：4 个指数加总（资金流口径）；成交额仅用上证+深证，避免与创业板/沪深300重复
-  // 任一指数数据缺失则返回 null（避免把缺失当成 0 求和，误导对比）
+  // 全市场合计 = 上证指数 + 深证成指（沪市全A股 + 深市全A股）。
+  // 创业板指成分股已包含在深证成指中，沪深300成分股分散在上证/深证中，
+  // 若四指数直接相加会严重重复计算（与东方财富「沪深两市」口径不符）。
+  const marketTodayFlowList = todayFlowList.slice(0, 2)
+  const marketYesterdayList = yesterdayList.slice(0, 2)
+  const hasMarketTodayFlow = marketTodayFlowList.some((t) => t !== null)
+
   const sumField = (list, field) => {
     if (list.some((i) => !i || i[field] === null || i[field] === undefined)) return null
     return list.reduce((s, i) => s + Number(i[field]), 0)
   }
-  // 三部分合计：主力 + 超大单 + 小单
   const sumCombined = (list) => {
-    if (list.some((i) => !i || i.mainNet == null || i.superLargeNet == null || i.smallNet == null)) return null
-    return list.reduce(
-      (s, i) => s + Number(i.mainNet) + Number(i.superLargeNet) + Number(i.smallNet),
-      0,
-    )
+    // 合计净流入 = 主力 + 散户（小单）。
+    // 注意：主力 = 超大单 + 大单，因此不能再把超大单加进去，否则重复计算。
+    if (list.some((i) => !i || i.mainNet == null || i.smallNet == null)) return null
+    return list.reduce((s, i) => s + Number(i.mainNet) + Number(i.smallNet), 0)
   }
-  // 成交额：仅上证(0) + 深证(1)，对应沪深两市，与同花顺口径一致
   const marketTotal = {
     today: tradingDay
       ? {
-          mainNet: hasTodayFlow ? sumField(todayFlowList, 'mainNet') : null,
-          superLargeNet: hasTodayFlow ? sumField(todayFlowList, 'superLargeNet') : null,
-          smallNet: hasTodayFlow ? sumField(todayFlowList, 'smallNet') : null,
-          combined: hasTodayFlow ? sumCombined(todayFlowList) : null,
+          mainNet: hasMarketTodayFlow ? sumField(marketTodayFlowList, 'mainNet') : null,
+          superLargeNet: hasMarketTodayFlow ? sumField(marketTodayFlowList, 'superLargeNet') : null,
+          smallNet: hasMarketTodayFlow ? sumField(marketTodayFlowList, 'smallNet') : null,
+          combined: hasMarketTodayFlow ? sumCombined(marketTodayFlowList) : null,
           amount: todayAmount,
         }
       : null,
     yesterday: {
-      date: yesterdayList[0]?.date ?? '',
-      mainNet: sumField(yesterdayList, 'mainNet'),
-      superLargeNet: sumField(yesterdayList, 'superLargeNet'),
-      smallNet: sumField(yesterdayList, 'smallNet'),
-      combined: sumCombined(yesterdayList),
+      date: marketYesterdayList[0]?.date ?? '',
+      mainNet: sumField(marketYesterdayList, 'mainNet'),
+      superLargeNet: sumField(marketYesterdayList, 'superLargeNet'),
+      smallNet: sumField(marketYesterdayList, 'smallNet'),
+      combined: sumCombined(marketYesterdayList),
       amount: yesterdayAmount,
     },
   }
@@ -387,9 +533,24 @@ export const queryCapitalFlow = async () => {
     marketTotal,
     indices,
   }
-
   cache = { at: Date.now(), value }
   return value
+}
+
+export const queryCapitalFlow = async ({ force = false, retries, timeoutMs } = {}) => {
+  if (!force && cache && Date.now() - cache.at < CACHE_TTL_MS) {
+    return cache.value
+  }
+  if (!force && capitalFlowInFlight) return capitalFlowInFlight
+
+  const request = loadCapitalFlow({ retries, timeoutMs })
+  if (force) return request
+  capitalFlowInFlight = request
+  try {
+    return await request
+  } finally {
+    if (capitalFlowInFlight === request) capitalFlowInFlight = null
+  }
 }
 
 /** 6 位股票/基金代码 → 东方财富 secid：沪市股票、5 开头 ETF 与沪 B 用 1.，其余用 0. */
@@ -454,7 +615,10 @@ export const filterStockSuggestions = (data) =>
  * 接口异常或收盘后返回空数据时，对应字段返回 null（前端显示「—」）。
  * 结果按查询的股票组合缓存 30 秒。
  */
-export const queryStockCapitalFlow = async (codes) => {
+export const queryStockCapitalFlow = async (
+  codes,
+  { force = false, retries = 4, timeoutMs } = {},
+) => {
   const uniq = [
     ...new Set(
       String(codes ?? '')
@@ -467,57 +631,68 @@ export const queryStockCapitalFlow = async (codes) => {
 
   const secids = uniq.map(codeToSecid).join(',')
   const hit = stockCache.get(secids)
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.value
+  if (!force && hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.value
+  const inFlight = stockInFlight.get(secids)
+  if (inFlight) return inFlight
 
-  let diff = []
-  try {
-    const json = await fetchJson(
-      'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2' +
-        `&secids=${secids}` +
-        '&fields=f12,f14,f2,f3,f62,f184,f66,f72,f78,f84',
-      4,
-    )
-    diff = json?.data?.diff ?? []
-  } catch {
-    diff = []
-  }
+  const request = (async () => {
+    let diff = []
+    try {
+      const json = await fetchJson(
+        'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2' +
+          `&secids=${secids}` +
+          '&fields=f12,f14,f2,f3,f62,f184,f66,f72,f78,f84',
+        retries,
+        timeoutMs,
+      )
+      diff = json?.data?.diff ?? []
+    } catch {
+      diff = []
+    }
 
-  const map = new Map(diff.map((d) => [d.f12, d]))
-  const num = (v) => (v === undefined || v === null || v === '-' ? null : Number(v))
-  const stocks = uniq.map((code) => {
-    const d = map.get(code)
-    if (!d) {
+    const map = new Map(diff.map((d) => [d.f12, d]))
+    const num = (v) => (v === undefined || v === null || v === '-' ? null : Number(v))
+    const stocks = uniq.map((code) => {
+      const d = map.get(code)
+      if (!d) {
+        return {
+          code,
+          name: null,
+          price: null,
+          changePct: null,
+          mainNet: null,
+          mainPct: null,
+          superLargeNet: null,
+          largeNet: null,
+          mediumNet: null,
+          smallNet: null,
+        }
+      }
       return {
         code,
-        name: null,
-        price: null,
-        changePct: null,
-        mainNet: null,
-        mainPct: null,
-        superLargeNet: null,
-        largeNet: null,
-        mediumNet: null,
-        smallNet: null,
+        name: d.f14 ?? null,
+        price: num(d.f2),
+        changePct: num(d.f3),
+        mainNet: num(d.f62),
+        mainPct: num(d.f184),
+        superLargeNet: num(d.f66),
+        largeNet: num(d.f72),
+        mediumNet: num(d.f78),
+        smallNet: num(d.f84),
       }
-    }
-    return {
-      code,
-      name: d.f14 ?? null,
-      price: num(d.f2), // 最新价
-      changePct: num(d.f3), // 涨跌幅（%）
-      mainNet: num(d.f62), // 主力净流入（元）
-      mainPct: num(d.f184), // 主力净占比（%）
-      superLargeNet: num(d.f66), // 超大单净流入（元）
-      largeNet: num(d.f72), // 大单净流入（元）
-      mediumNet: num(d.f78), // 中单净流入（元）
-      smallNet: num(d.f84), // 小单净流入（元）
-    }
-  })
+    })
 
-  const value = { stocks }
-  if (stockCache.size > 200) stockCache.clear()
-  stockCache.set(secids, { at: Date.now(), value })
-  return value
+    const value = { stocks }
+    if (stockCache.size > 200) stockCache.clear()
+    stockCache.set(secids, { at: Date.now(), value })
+    return value
+  })()
+  stockInFlight.set(secids, request)
+  try {
+    return await request
+  } finally {
+    if (stockInFlight.get(secids) === request) stockInFlight.delete(secids)
+  }
 }
 
 /** 资金方向估算的滑动窗口（分钟） */
@@ -528,14 +703,14 @@ const DIRECTION_THRESHOLD = 0.05
 const directionCache = new Map()
 
 /** 拉取单只标的今日 1 分钟分时，解析为 { c, h, l, a } 序列（收盘/最高/最低/成交额）。 */
-const fetchMinuteBars = async (secid) => {
+const fetchMinuteBars = async (secid, { retries = 4, timeoutMs } = {}) => {
   const url =
     'https://push2his.eastmoney.com/api/qt/stock/trends2/get' +
     `?secid=${secid}` +
     '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13' +
     '&fields2=f51,f52,f53,f54,f55,f56,f57,f58' +
     '&iscr=0&ndays=1'
-  const json = await fetchJson(url, 4)
+  const json = await fetchJson(url, retries, timeoutMs)
   const trends = json?.data?.trends ?? []
   const bars = []
   for (const line of trends) {
@@ -608,7 +783,26 @@ export const classifyCapitalDirection = (norm) =>
  *   recentNorm, recentInflowStrength, recentOutflowStrength, amount, bars }] }
  * 数据缺失时对应字段返回 null，direction 为 'unknown'。
  */
-export const queryCapitalDirection = async (codes) => {
+const mapWithConcurrency = async (items, limit, mapper) => {
+  const results = new Array(items.length)
+  let nextIndex = 0
+  const workerCount = Math.min(Math.max(1, limit), items.length)
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex
+        nextIndex += 1
+        results[index] = await mapper(items[index], index)
+      }
+    }),
+  )
+  return results
+}
+
+export const queryCapitalDirection = async (
+  codes,
+  { force = false, retries = 4, timeoutMs, concurrency = 6 } = {},
+) => {
   const uniq = [
     ...new Set(
       String(codes ?? '')
@@ -621,13 +815,15 @@ export const queryCapitalDirection = async (codes) => {
 
   const key = uniq.join(',')
   const hit = directionCache.get(key)
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.value
+  if (!force && hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.value
+  const inFlight = directionInFlight.get(key)
+  if (inFlight) return inFlight
 
-  const items = await Promise.all(
-    uniq.map(async (code) => {
+  const request = (async () => {
+    const items = await mapWithConcurrency(uniq, concurrency, async (code) => {
       let bars = []
       try {
-        bars = await fetchMinuteBars(codeToSecid(code))
+        bars = await fetchMinuteBars(codeToSecid(code), { retries, timeoutMs })
       } catch {
         bars = []
       }
@@ -665,11 +861,17 @@ export const queryCapitalDirection = async (codes) => {
         amount,
         bars: bars.length,
       }
-    }),
-  )
+    })
 
-  const value = { items }
-  if (directionCache.size > 200) directionCache.clear()
-  directionCache.set(key, { at: Date.now(), value })
-  return value
+    const value = { items }
+    if (directionCache.size > 200) directionCache.clear()
+    directionCache.set(key, { at: Date.now(), value })
+    return value
+  })()
+  directionInFlight.set(key, request)
+  try {
+    return await request
+  } finally {
+    if (directionInFlight.get(key) === request) directionInFlight.delete(key)
+  }
 }

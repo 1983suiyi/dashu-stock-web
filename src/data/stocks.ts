@@ -95,6 +95,7 @@ export const demoStocks: StockRecord[] = demoRows.map(
     pledgeRatio: null,
     operatingCashFlow: null,
     parentNetProfit: null,
+    deductedNetProfit: null,
     highPrice1y: null,
     lowPrice1y: Number((price / (1 + gain1y)).toFixed(2)),
     lowPrice3y: null,

@@ -128,6 +128,9 @@ const getMarketDataFetcher = async () => {
   return fetchRealMarketData
 }
 
+/** K 线按「股票数据所属交易日」存储，而非调度运行日期，避免非交易日 runDate 推进后查不到 K 线。 */
+const klineDateOf = (state) => state?.meta?.tradeDate ?? state?.runDate
+
 const saveKlineEntries = (runDate, entries) => {
   const insert = db.prepare(`
     INSERT INTO daily_market_klines (run_date, symbol, payload)
@@ -191,7 +194,7 @@ const runKlinePhase = async (state) => {
     const batch = targets.slice(index, index + KLINE_BATCH_SIZE)
     try {
       const result = await klineBatchFetcher(batch.join(','), '1100')
-      saveKlineEntries(state.runDate, result.data ?? {})
+      saveKlineEntries(klineDateOf(state), result.data ?? {})
       const batchFailed = new Set(result.failed ?? [])
       for (const symbol of batch) {
         if (!Object.hasOwn(result.data ?? {}, symbol)) batchFailed.add(symbol)
@@ -262,24 +265,49 @@ const runMarketPhase = async (runDate, retryCount = 0) => {
     )
 
     if (meta.tradeDate !== runDate) {
-      updateState({
+      // 非交易日：股票数据沿用最新交易日，但 K 线仍可能缺失（如首次部署、历史数据丢失）。
+      // 检查最新交易日是否已有 K 线，缺失则补拉一次，确保评分可用。
+      const existingKlines = db
+        .prepare('SELECT COUNT(*) AS count FROM daily_market_klines WHERE run_date = ?')
+        .get(meta.tradeDate).count
+      const latestStocks = previousSnapshot.stocks.length ? previousSnapshot.stocks : stocks
+      if (existingKlines > 0 || latestStocks.length === 0) {
+        updateState({
+          runDate,
+          status: 'no_new_trading_day',
+          phase: 'done',
+          stocks: latestStocks,
+          meta: previousSnapshot.meta ?? meta,
+          failedCodes: [],
+          retryCount,
+          retryAt: null,
+          lastError: null,
+        })
+        console.log(
+          `[daily-market] ${runDate} 未发现当日交易数据（最新交易日 ${meta.tradeDate}），`,
+        )
+        return
+      }
+      console.log(
+        `[daily-market] ${runDate} 最新交易日 ${meta.tradeDate} 无 K 线数据，补拉 K 线`,
+      )
+      const state = updateState({
         runDate,
-        status: 'no_new_trading_day',
-        phase: 'done',
-        stocks: previousSnapshot.stocks.length ? previousSnapshot.stocks : stocks,
+        status: 'fetching_klines',
+        phase: 'kline',
+        stocks: latestStocks,
         meta: previousSnapshot.meta ?? meta,
-        failedCodes: [],
+        failedCodes: latestStocks.map((stock) => stockSymbol(stock.code)).filter(Boolean),
         retryCount,
         retryAt: null,
         lastError: null,
       })
-      console.log(
-        `[daily-market] ${runDate} 未发现当日交易数据（最新交易日 ${meta.tradeDate}），跳过 K 线拉取`,
-      )
+      await runKlinePhase(state)
       return
     }
 
-    db.prepare('DELETE FROM daily_market_klines').run()
+    // 新交易日：清空该交易日旧 K 线（如有），重新拉取
+    db.prepare('DELETE FROM daily_market_klines WHERE run_date = ?').run(meta.tradeDate)
     const state = updateState({
       runDate,
       status: 'fetching_klines',
@@ -371,6 +399,15 @@ export const startDailyMarketScheduler = ({
   }
 }
 
+/** 立即执行一次全市场拉取（忽略 runDate 检查），用于手动补数据。 */
+export const runDailyMarketNow = async () => {
+  // 先清空旧快照并把 runDate 设为过期值，确保新拉取的数据（含新增字段）能覆盖旧数据，
+  // 否则当最新交易日早于今天时，runMarketPhase 会保留旧快照。
+  updateState({ stocks: [], meta: null, runDate: '1970-01-01', status: 'waiting' })
+  const runDate = chinaDate()
+  await runMarketPhase(runDate)
+}
+
 export const getDailyMarketPayload = ({ statusOnly = false } = {}) => {
   const state = parseState(getStateRow())
   if (!state) {
@@ -387,9 +424,10 @@ export const getDailyMarketPayload = ({ statusOnly = false } = {}) => {
     }
   }
 
+  const klineDate = klineDateOf(state)
   const klineCount = db
     .prepare('SELECT COUNT(*) AS count FROM daily_market_klines WHERE run_date = ?')
-    .get(state.runDate).count
+    .get(klineDate).count
   const meta = state.meta
     ? { ...state.meta, klineCount }
     : null
@@ -409,7 +447,7 @@ export const getDailyMarketPayload = ({ statusOnly = false } = {}) => {
 
   const rows = db
     .prepare('SELECT symbol, payload FROM daily_market_klines WHERE run_date = ?')
-    .all(state.runDate)
+    .all(klineDate)
   const entries = new Map(
     rows.map((row) => [row.symbol, JSON.parse(row.payload)]),
   )

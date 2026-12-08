@@ -16,6 +16,7 @@ const ALLOWED_KINDS = new Set([
   'totalAssets',
   'capitalEvents',
   'archives',
+  'watchGroups',
 ])
 
 const MAX_PAYLOAD_BYTES = 2 * 1024 * 1024 // 单类数据 2MB 上限
