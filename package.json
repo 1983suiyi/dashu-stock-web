@@ -10,6 +10,7 @@
     "test": "node --experimental-strip-types --test tests/*.test.ts tests/*.test.mjs",
     "start": "node --env-file-if-exists=.env server/index.mjs",
     "backup": "node server/backup.mjs",
+    "backtest": "node --experimental-strip-types scripts/backtest-pb-ic.mts",
     "preview": "vite preview"
   },
   "dependencies": {
