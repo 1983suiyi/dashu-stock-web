@@ -1086,6 +1086,115 @@ const pressureView = (v: number | null) =>
 const netColor = (v: number | null) =>
   v === null ? 'inherit' : v > 0 ? '#ef4444' : v < 0 ? '#22c55e' : 'inherit'
 
+/** 6 位代码 → 东方财富 secid：沪市股票、5 开头 ETF 与沪 B 用 1.，其余用 0. */
+const stockCodeToSecid = (code: string) => (/^[569]/.test(code) ? `1.${code}` : `0.${code}`)
+
+const EASTMONEY_JSONP_TIMEOUT_MS = 5_000
+let jsonpSeq = 0
+
+/**
+ * 东方财富 push2 接口按出口 IP 反爬：服务器（云主机 IP）会被拒，
+ * 但浏览器（住宅/办公 IP）可正常访问。该接口支持 JSONP（cb 回调），
+ * 因此服务端拿不到数据时改由前端直连，字段与东财口径完全一致。
+ */
+const jsonpJson = <T,>(url: string): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const callbackName = `__emJsonp${Date.now()}${jsonpSeq++}`
+    const script = document.createElement('script')
+    let timer = 0
+    const cleanup = () => {
+      window.clearTimeout(timer)
+      script.remove()
+      delete (window as unknown as Record<string, unknown>)[callbackName]
+    }
+    timer = window.setTimeout(() => {
+      cleanup()
+      reject(new Error('东方财富直连超时'))
+    }, EASTMONEY_JSONP_TIMEOUT_MS)
+    ;(window as unknown as Record<string, unknown>)[callbackName] = (data: T) => {
+      cleanup()
+      resolve(data)
+    }
+    script.onerror = () => {
+      cleanup()
+      reject(new Error('东方财富直连失败'))
+    }
+    script.src = `${url}${url.includes('?') ? '&' : '?'}cb=${callbackName}`
+    document.body.appendChild(script)
+  })
+
+type EastmoneyDiffRow = {
+  f12?: string
+  f14?: string
+  f2?: number
+  f3?: number
+  f62?: number
+  f184?: number
+  f66?: number
+  f72?: number
+  f78?: number
+  f84?: number
+}
+
+const toNullableNumber = (value: unknown): number | null => {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+/**
+ * 浏览器直连东方财富拉取个股/ETF 资金流，字段与服务端完全一致。
+ * 仅在服务端接口返回空数据时作为兜底调用。
+ */
+const fetchStockFlowDirect = async (
+  codes: string[],
+): Promise<StockCapitalFlowPayload | null> => {
+  const uniq = [...new Set(codes.filter((code) => /^\d{6}$/.test(code)))]
+  if (uniq.length === 0) return null
+  const secids = uniq.map(stockCodeToSecid).join(',')
+  const json = await jsonpJson<{ data?: { diff?: EastmoneyDiffRow[] } }>(
+    'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2' +
+      `&secids=${secids}` +
+      '&fields=f12,f14,f2,f3,f62,f184,f66,f72,f78,f84',
+  )
+  const diff = json?.data?.diff ?? []
+  if (diff.length === 0) return null
+  const map = new Map(diff.map((row) => [row.f12, row]))
+  const stocks: StockCapitalFlowItem[] = uniq.map((code) => {
+    const row = map.get(code)
+    if (!row) {
+      return {
+        code,
+        name: null,
+        price: null,
+        changePct: null,
+        mainNet: null,
+        mainPct: null,
+        superLargeNet: null,
+        largeNet: null,
+        mediumNet: null,
+        smallNet: null,
+      }
+    }
+    return {
+      code,
+      name: row.f14 ?? null,
+      price: toNullableNumber(row.f2),
+      changePct: toNullableNumber(row.f3),
+      mainNet: toNullableNumber(row.f62),
+      mainPct: toNullableNumber(row.f184),
+      superLargeNet: toNullableNumber(row.f66),
+      largeNet: toNullableNumber(row.f72),
+      mediumNet: toNullableNumber(row.f78),
+      smallNet: toNullableNumber(row.f84),
+    }
+  })
+  return { stocks }
+}
+
+/** 服务端返回是否含有有效资金流数据，用于决定是否走前端直连兜底。 */
+const hasStockFlowData = (payload: StockCapitalFlowPayload | null): boolean =>
+  Boolean(payload?.stocks?.some((item) => item.mainNet !== null || item.price !== null))
+
 type IndexCache = {
   date: string
   snapshot: IndexSnapshot
@@ -2171,10 +2280,20 @@ function App() {
       if (cancelled || document.visibilityState !== 'visible' || inFlight) return
       inFlight = true
       try {
-        const response = await fetch(`/api/stock-capital-flow?codes=${activeCodesKey}`)
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const payload = (await response.json()) as StockCapitalFlowPayload
-        if (cancelled) return
+        let payload: StockCapitalFlowPayload | null = null
+        try {
+          const response = await fetch(`/api/stock-capital-flow?codes=${activeCodesKey}`)
+          if (response.ok) {
+            const serverPayload = (await response.json()) as StockCapitalFlowPayload
+            if (hasStockFlowData(serverPayload)) payload = serverPayload
+          }
+        } catch {
+          // 服务端不可用时继续尝试前端直连兜底
+        }
+        if (!payload) {
+          payload = await fetchStockFlowDirect(activeCodesKey.split(','))
+        }
+        if (cancelled || !payload) return
         setStockFlow(payload)
         setStockFlowUpdatedAt(new Date())
       } catch {
