@@ -1250,17 +1250,19 @@ const emptyDirectionItem = (code: string, bars = 0): CapitalDirectionItem => ({
   bars,
 })
 
-/** 浏览器直连东方财富拉取单只标的今日 1 分钟分时，解析为 { c, h, l, a }。 */
+/** 浏览器直连东方财富拉取 1 分钟分时，解析为 { c, h, l, a } 序列。 */
 const fetchMinuteBarsDirect = async (code: string): Promise<MinuteBar[]> => {
   const json = await jsonpJson<{ data?: { trends?: string[] } }>(
     'https://push2his.eastmoney.com/api/qt/stock/trends2/get' +
       `?secid=${stockCodeToSecid(code)}` +
       '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13' +
       '&fields2=f51,f52,f53,f54,f55,f56,f57,f58' +
-      '&iscr=0&ndays=1',
+      '&iscr=0&ndays=2',
   )
   const trends = json?.data?.trends ?? []
-  const bars: MinuteBar[] = []
+  // ndays=2 时返回最近两个交易日，按日期分组后取最近一个分时足量的交易日：
+  // 开盘前/盘初当日分时不足时自动回退到上一交易日，避免整表为空。
+  const groups = new Map<string, MinuteBar[]>()
   for (const line of trends) {
     const parts = line.split(',')
     const c = Number(parts[2])
@@ -1268,9 +1270,17 @@ const fetchMinuteBarsDirect = async (code: string): Promise<MinuteBar[]> => {
     const l = Number(parts[4])
     const a = Number(parts[6])
     if (![c, h, l, a].every(Number.isFinite)) continue
-    bars.push({ c, h, l, a })
+    const day = parts[0].slice(0, 10)
+    const bucket = groups.get(day)
+    if (bucket) bucket.push({ c, h, l, a })
+    else groups.set(day, [{ c, h, l, a }])
   }
-  return bars
+  const days = [...groups.keys()].sort()
+  for (let i = days.length - 1; i >= 0; i -= 1) {
+    const bars = groups.get(days[i]) ?? []
+    if (bars.length >= 10) return bars
+  }
+  return days.length ? (groups.get(days[days.length - 1]) ?? []) : []
 }
 
 /**
