@@ -372,7 +372,12 @@ export const getCapitalDirectionForRequest = async ({
   at = new Date(),
   query = queryCapitalDirection,
 } = {}) => {
-  if (!isMarketOpen(at)) return getUserCloseSnapshot(userId, codes, at.getTime()).direction
+  if (!isMarketOpen(at)) {
+    const snapshot = getUserCloseSnapshot(userId, codes, at.getTime()).direction
+    if (snapshot.items?.some((item) => item.norm !== null)) return snapshot
+    // 收盘快照缺失（如收盘任务未运行）时，用最新分时（含上一交易日）现场估算
+    return query(codes)
+  }
   const payload = await query(codes)
   if (realtimeEnabled && userId) {
     saveLastGoodUserDirection(userId, payload.items, chinaDate(at))

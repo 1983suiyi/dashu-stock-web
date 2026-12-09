@@ -2404,7 +2404,8 @@ function App() {
     }
   }, [watchGroups, activeGroupId])
 
-  // 个股资金流：仅「实时行情」页且当前分组非空时查询，每 30 秒刷新一次，标签页隐藏时暂停。
+  // 个股资金流 + 资金方向估算：同一分组、同一次刷新，保证两个面板时间同步；
+  // 每 30 秒刷新一次，标签页隐藏时暂停。服务端无数据时改由前端直连东财兜底。
   useEffect(() => {
     if (activeView !== 'realtime' || !activeCodesKey) return
     let cancelled = false
@@ -2412,62 +2413,44 @@ function App() {
     const refresh = async () => {
       if (cancelled || document.visibilityState !== 'visible' || inFlight) return
       inFlight = true
+      const codes = activeCodesKey.split(',')
+      const timestamp = new Date()
       try {
-        let payload: StockCapitalFlowPayload | null = null
-        try {
-          const response = await fetch(`/api/stock-capital-flow?codes=${activeCodesKey}`)
-          if (response.ok) {
-            const serverPayload = (await response.json()) as StockCapitalFlowPayload
-            if (hasStockFlowData(serverPayload)) payload = serverPayload
-          }
-        } catch {
-          // 服务端不可用时继续尝试前端直连兜底
+        const [stockPayload, directionPayload] = await Promise.all([
+          (async () => {
+            try {
+              const response = await fetch(`/api/stock-capital-flow?codes=${activeCodesKey}`)
+              if (response.ok) {
+                const serverPayload = (await response.json()) as StockCapitalFlowPayload
+                if (hasStockFlowData(serverPayload)) return serverPayload
+              }
+            } catch {
+              // 服务端不可用时继续尝试前端直连兜底
+            }
+            return fetchStockFlowDirect(codes)
+          })(),
+          (async () => {
+            try {
+              const response = await fetch(`/api/capital-direction?codes=${activeCodesKey}`)
+              if (response.ok) {
+                const serverPayload = (await response.json()) as CapitalDirectionPayload
+                if (hasCapitalDirectionData(serverPayload)) return serverPayload
+              }
+            } catch {
+              // 服务端不可用时继续尝试前端直连兜底
+            }
+            return fetchCapitalDirectionDirect(codes)
+          })(),
+        ])
+        if (cancelled) return
+        if (stockPayload) {
+          setStockFlow(stockPayload)
+          setStockFlowUpdatedAt(timestamp)
         }
-        if (!payload) {
-          payload = await fetchStockFlowDirect(activeCodesKey.split(','))
+        if (directionPayload) {
+          setCapitalDirection(directionPayload)
+          setCapitalDirectionUpdatedAt(timestamp)
         }
-        if (cancelled || !payload) return
-        setStockFlow(payload)
-        setStockFlowUpdatedAt(new Date())
-      } catch {
-        // 静默失败，不阻塞页面
-      } finally {
-        inFlight = false
-      }
-    }
-    void refresh()
-    const timer = window.setInterval(refresh, STOCK_FLOW_REFRESH_MS)
-    return () => {
-      cancelled = true
-      window.clearInterval(timer)
-    }
-  }, [activeView, activeCodesKey])
-
-  // 资金方向估算：与个股资金流同分组、同刷新节奏；标签页隐藏时暂停。
-  useEffect(() => {
-    if (activeView !== 'realtime' || !activeCodesKey) return
-    let cancelled = false
-    let inFlight = false
-    const refresh = async () => {
-      if (cancelled || document.visibilityState !== 'visible' || inFlight) return
-      inFlight = true
-      try {
-        let payload: CapitalDirectionPayload | null = null
-        try {
-          const response = await fetch(`/api/capital-direction?codes=${activeCodesKey}`)
-          if (response.ok) {
-            const serverPayload = (await response.json()) as CapitalDirectionPayload
-            if (hasCapitalDirectionData(serverPayload)) payload = serverPayload
-          }
-        } catch {
-          // 服务端不可用时继续尝试前端直连兜底
-        }
-        if (!payload) {
-          payload = await fetchCapitalDirectionDirect(activeCodesKey.split(','))
-        }
-        if (cancelled || !payload) return
-        setCapitalDirection(payload)
-        setCapitalDirectionUpdatedAt(new Date())
       } catch {
         // 静默失败，不阻塞页面
       } finally {

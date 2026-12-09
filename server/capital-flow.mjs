@@ -559,6 +559,14 @@ const codeToSecid = (code) => {
   return `${c.startsWith('5') || c.startsWith('6') || c.startsWith('9') ? '1' : '0'}.${c}`
 }
 
+/** 6 位代码 → 腾讯行情符号：沪市（5/6/9）sh，北交所（4/8）bj，其余深市 sz。 */
+const codeToTencentSymbol = (code) => {
+  const c = String(code).replace(/\D/g, '').slice(0, 6)
+  if (/^[569]/.test(c)) return `sh${c}`
+  if (/^[48]/.test(c)) return `bj${c}`
+  return `sz${c}`
+}
+
 /**
  * 按名称搜索 A 股与场内基金候选（东方财富搜索建议接口）。
  * 结果缓存 5 分钟；仅返回可交易的 A 股与场内基金，排除港股等同名标的。
@@ -819,6 +827,39 @@ const fetchMinuteBars = async (secid, { retries = 4, timeoutMs } = {}) => {
   return bars
 }
 
+/**
+ * 腾讯 1 分钟 K 线兜底：东财 push2his 在部分网络环境被阻断（与 push2 同源问题），
+ * 改用腾讯 m1 K 线（随 K 线模块同源、服务器可达）。返回按日期分组后「最近一个
+ * 分时足量的交易日」的 bars；开盘前/盘初当日不足时回退到上一交易日。
+ * 权重用成交量近似成交额：norm 为比值，单位常量会被约掉，结论等价。
+ */
+const fetchTencentMinuteBars = async (code, { retries = 2, timeoutMs } = {}) => {
+  const symbol = codeToTencentSymbol(code)
+  const url = `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline?param=${symbol},m1,,320`
+  const json = await fetchJson(url, retries, timeoutMs)
+  const raw = json?.data?.[symbol]?.m1 ?? []
+  const groups = new Map()
+  for (const bar of raw) {
+    const t = String(bar?.[0] ?? '')
+    if (t.length < 12) continue
+    const c = Number(bar[2])
+    const h = Number(bar[3])
+    const l = Number(bar[4])
+    const a = Number(bar[5])
+    if (![c, h, l, a].every(Number.isFinite)) continue
+    const day = `${t.slice(0, 4)}-${t.slice(4, 6)}-${t.slice(6, 8)}`
+    const bucket = groups.get(day)
+    if (bucket) bucket.push({ c, h, l, a })
+    else groups.set(day, [{ c, h, l, a }])
+  }
+  const days = [...groups.keys()].sort()
+  for (let i = days.length - 1; i >= 0; i -= 1) {
+    const bars = groups.get(days[i])
+    if (bars.length >= 10) return bars
+  }
+  return days.length ? (groups.get(days[days.length - 1]) ?? []) : []
+}
+
 /** CLV：收盘价在当根 K 线高低区间中的位置，[-1,1]。 */
 export const clvOf = (bar) => {
   const range = bar.h - bar.l
@@ -920,6 +961,14 @@ export const queryCapitalDirection = async (
         bars = await fetchMinuteBars(codeToSecid(code), { retries, timeoutMs })
       } catch {
         bars = []
+      }
+      if (bars.length < 10) {
+        try {
+          const fallback = await fetchTencentMinuteBars(code, { timeoutMs })
+          if (fallback.length >= 10) bars = fallback
+        } catch {
+          // 腾讯兜底也失败时保留东财的空结果
+        }
       }
       if (bars.length < 10) {
         return {
