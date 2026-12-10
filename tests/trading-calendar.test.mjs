@@ -4,8 +4,8 @@ import {
   chinaDate,
   chinaMinuteOfDay,
   isCloseCaptureWindow,
-  isMarketOpen,
   isTradingDate,
+  isTradingHours,
   nextTradingDate,
   snapshotExpiresAt,
 } from '../server/trading-calendar.mjs'
@@ -14,11 +14,14 @@ test('calendar uses China local time and recognizes holidays and weekends', () =
   const beforeClose = new Date('2026-11-30T06:59:00.000Z')
   const close = new Date('2026-11-30T07:00:00.000Z')
   const recoveryWindowEnd = new Date('2026-11-30T07:15:00.000Z')
+  const lunchBreak = new Date('2026-11-30T03:45:00.000Z')
 
   assert.equal(chinaDate(close), '2026-11-30')
   assert.equal(chinaMinuteOfDay(close), 15 * 60)
-  assert.equal(isMarketOpen(beforeClose), true)
-  assert.equal(isMarketOpen(close), false)
+  assert.equal(isTradingHours(beforeClose), true)
+  assert.equal(isTradingHours(close), false)
+  // 午间休市（11:30–13:00）仍属当日交易时段：上游保留 11:30 的冻结数据
+  assert.equal(isTradingHours(lunchBreak), true)
   assert.equal(isCloseCaptureWindow(close), true)
   assert.equal(isCloseCaptureWindow(recoveryWindowEnd), false)
   assert.equal(isTradingDate('2026-10-05'), false)

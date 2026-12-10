@@ -261,6 +261,26 @@ test('close capture aggregates devices, isolates accounts, retries claims, and s
     assert.equal(direction.items[0].direction, 'inflow')
   })
 
+  await t.test('lunch break still queries upstream instead of reporting a closed market', async () => {
+    let upstreamCalls = 0
+    const lunchBreak = new Date('2026-11-30T03:45:00.000Z')
+    const market = await closing.getCapitalFlowForRequest({
+      at: lunchBreak,
+      query: async () => {
+        upstreamCalls += 1
+        return {
+          isTradingDay: true,
+          date: '2026-11-30',
+          marketTotal: { today: null, yesterday: null },
+          indices: [{ code: '000001', name: '上证指数', series: [{ date: '2026-11-30' }] }],
+        }
+      },
+    })
+    assert.equal(upstreamCalls, 1)
+    assert.equal(market.isTradingDay, true)
+    assert.equal(market.isClosingSnapshot, undefined)
+  })
+
   await t.test('expired snapshots are removed exactly at 09:29 on the next trading day', () => {
     const removed = closing.cleanupExpiredClosingSnapshots(
       Date.parse('2026-11-30T01:29:00.000Z'),

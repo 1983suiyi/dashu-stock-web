@@ -9,8 +9,8 @@ import {
 import {
   chinaDate,
   isCloseCaptureWindow,
-  isMarketOpen,
   isTradingDate,
+  isTradingHours,
   snapshotExpiresAt,
 } from './trading-calendar.mjs'
 
@@ -248,7 +248,7 @@ export const getCapitalFlowForRequest = async ({
   at = new Date(),
   query = queryCapitalFlow,
 } = {}) => {
-  if (!isMarketOpen(at)) {
+  if (!isTradingHours(at)) {
     return getMarketCloseSnapshot(at.getTime()) ?? emptyMarketResponse(at)
   }
   const payload = await query()
@@ -357,7 +357,7 @@ export const getStockCapitalFlowForRequest = async ({
   at = new Date(),
   query = queryStockCapitalFlow,
 } = {}) => {
-  if (!isMarketOpen(at)) return getUserCloseSnapshot(userId, codes, at.getTime())
+  if (!isTradingHours(at)) return getUserCloseSnapshot(userId, codes, at.getTime())
   const payload = await query(codes)
   if (realtimeEnabled && userId) {
     saveLastGoodUserStockFlow(userId, payload.stocks, chinaDate(at))
@@ -372,7 +372,7 @@ export const getCapitalDirectionForRequest = async ({
   at = new Date(),
   query = queryCapitalDirection,
 } = {}) => {
-  if (!isMarketOpen(at)) {
+  if (!isTradingHours(at)) {
     const snapshot = getUserCloseSnapshot(userId, codes, at.getTime()).direction
     if (snapshot.items?.some((item) => item.norm !== null)) return snapshot
     // 收盘快照缺失（如收盘任务未运行）时，用最新分时（含上一交易日）现场估算

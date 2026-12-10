@@ -67,14 +67,18 @@ export const snapshotExpiresAt = (tradeDate) => {
 
 export const isAfterClose = (date = new Date()) => chinaMinuteOfDay(date) >= 15 * 60
 
-export const isMarketOpen = (date = new Date()) => {
-  const dateString = chinaDate(date)
+/**
+ * 交易日的交易时段：09:30–15:00，含 11:30–13:00 午间休市。
+ *
+ * 用于判断「是否应向实时上游取数」。午休期间上游仍保留上午 11:30 的冻结数据，
+ * 若把午休当作收盘处理，会因当日收盘快照尚未生成而误判为「今日休市」、整块无数据。
+ */
+export const isTradingHours = (date = new Date()) => {
   const minute = chinaMinuteOfDay(date)
-  const inMorningSession = minute >= 9 * 60 + 30 && minute < 11 * 60 + 30
-  const inAfternoonSession = minute >= 13 * 60 && minute < 15 * 60
   return (
-    isTradingDate(dateString) === true &&
-    (inMorningSession || inAfternoonSession)
+    isTradingDate(chinaDate(date)) === true &&
+    minute >= 9 * 60 + 30 &&
+    minute < 15 * 60
   )
 }
 
