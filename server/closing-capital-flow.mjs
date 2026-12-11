@@ -2,6 +2,8 @@ import { db, now } from './db.mjs'
 import { getSessionUser } from './auth.mjs'
 import { fail, ok, readJsonBody } from './http.mjs'
 import {
+  isTargetCode,
+  normalizeTargetCode,
   queryCapitalDirection,
   queryCapitalFlow,
   queryStockCapitalFlow,
@@ -36,8 +38,8 @@ let calendarWarningDate = ''
 
 const normalizeCodes = (codes) =>
   [...new Set((Array.isArray(codes) ? codes : [])
-    .map((code) => String(code ?? '').trim())
-    .filter((code) => /^\d{6}$/.test(code)))]
+    .map((code) => normalizeTargetCode(code))
+    .filter(Boolean))]
     .slice(0, MAX_CODES_PER_USER)
 
 const splitIntoBatches = (items, size = MAX_CODES_PER_QUERY) =>
@@ -173,7 +175,7 @@ export const saveLastGoodMarketFlow = (payload, date = tradeDateFor()) => {
 
 const saveLastGoodUserItems = (userId, kind, items, isValid, date) => {
   const valid = (Array.isArray(items) ? items : []).filter(
-    (item) => /^\d{6}$/.test(String(item?.code ?? '')) && isValid(item),
+    (item) => isTargetCode(item?.code) && isValid(item),
   )
   if (valid.length === 0) return 0
 
@@ -499,7 +501,7 @@ const fetchStocksForCodes = async (codes, queryStocks) => {
   const byCode = new Map()
   for (const result of results) {
     for (const stock of result?.stocks ?? []) {
-      if (/^\d{6}$/.test(String(stock?.code ?? ''))) byCode.set(stock.code, stock)
+      if (isTargetCode(stock?.code)) byCode.set(stock.code, stock)
     }
   }
   return byCode
@@ -523,7 +525,7 @@ const fetchDirectionForCodes = async (codes, queryDirection) => {
   const byCode = new Map()
   for (const result of results) {
     for (const item of result?.items ?? []) {
-      if (/^\d{6}$/.test(String(item?.code ?? ''))) byCode.set(item.code, item)
+      if (isTargetCode(item?.code)) byCode.set(item.code, item)
     }
   }
   return byCode
@@ -698,7 +700,7 @@ const syncWatchlist = async (req, res) => {
       return true
     }
     const validUniqueCodes = new Set(
-      codes.map((code) => String(code ?? '').trim()).filter((code) => /^\d{6}$/.test(code)),
+      codes.map((code) => String(code ?? '').trim()).filter((code) => isTargetCode(code)),
     )
     if (validUniqueCodes.size > MAX_CODES_PER_USER) {
       fail(res, 413, 'INVALID_INPUT', '自选标的数量超过上限')
