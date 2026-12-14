@@ -553,9 +553,35 @@ export const queryCapitalFlow = async ({ force = false, retries, timeoutMs } = {
   }
 }
 
-/** 6 位股票/基金代码 → 东方财富 secid：沪市股票、5 开头 ETF 与沪 B 用 1.，其余用 0. */
+/** 板块代码：东财「BK + 4 位数字」，统一在 90 市场（如 银行 BK0475）。 */
+const SECTOR_CODE_RE = /^BK\d{4}$/i
+
+/**
+ * 自选标的代码是否受支持：6 位股票/基金，或板块代码 BKxxxx。
+ * 板块与个股资金流走同一东财接口、同一批字段。
+ */
+export const isTargetCode = (code) => {
+  const raw = String(code ?? '').trim()
+  return /^\d{6}$/.test(raw) || SECTOR_CODE_RE.test(raw)
+}
+
+/** 归一化标代码：板块转大写 BKxxxx，其余去掉非数字取前 6 位；非法返回空串。 */
+export const normalizeTargetCode = (code) => {
+  const raw = String(code ?? '').trim()
+  if (SECTOR_CODE_RE.test(raw)) return raw.toUpperCase()
+  const digits = raw.replace(/\D/g, '').slice(0, 6)
+  return digits.length === 6 ? digits : ''
+}
+
+/**
+ * 标的代码 → 东方财富 secid：
+ * - 板块 BKxxxx → 90.BKxxxx（东财板块统一 90 市场）
+ * - 沪市股票、5 开头 ETF 与沪 B 用 1.，其余用 0.
+ */
 const codeToSecid = (code) => {
-  const c = String(code).replace(/\D/g, '').slice(0, 6)
+  const raw = String(code).trim()
+  if (SECTOR_CODE_RE.test(raw)) return `90.${raw.toUpperCase()}`
+  const c = raw.replace(/\D/g, '').slice(0, 6)
   return `${c.startsWith('5') || c.startsWith('6') || c.startsWith('9') ? '1' : '0'}.${c}`
 }
 
@@ -598,17 +624,26 @@ export const searchStocks = async (keyword) => {
 
 export const filterStockSuggestions = (data) =>
   data
-    .filter(
-      (item) =>
+    .filter((item) => {
+      if (typeof item?.Name !== 'string') return false
+      const code = String(item?.Code ?? '')
+      const quoteId = String(item?.QuoteID ?? '')
+      // 板块：东财搜索返回 Classify='BK'、Code='BKxxxx'、QuoteID='90.BKxxxx'
+      if (item?.Classify === 'BK' && SECTOR_CODE_RE.test(code) && /^90\.BK\d{4}$/i.test(quoteId)) {
+        return true
+      }
+      // A 股 / 场内基金
+      return (
         ['AStock', 'Fund', '23'].includes(item?.Classify) &&
-        /^\d{6}$/.test(String(item?.Code ?? '')) &&
-        typeof item?.Name === 'string' &&
-        /^[01]\.\d{6}$/.test(String(item?.QuoteID ?? '')),
-    )
+        /^\d{6}$/.test(code) &&
+        /^[01]\.\d{6}$/.test(quoteId)
+      )
+    })
     .map((item) => ({
       code: String(item.Code),
       name: item.Name,
-      category: item.Classify === 'Fund' ? 'ETF/基金' : 'A股',
+      category:
+        item.Classify === 'BK' ? '板块' : item.Classify === 'Fund' ? 'ETF/基金' : 'A股',
     }))
     .filter((item, index, all) => all.findIndex((candidate) => candidate.code === item.code) === index)
     .slice(0, 10)
@@ -631,8 +666,8 @@ export const queryStockCapitalFlow = async (
     ...new Set(
       String(codes ?? '')
         .split(',')
-        .map((c) => c.trim().replace(/\D/g, ''))
-        .filter((c) => c.length === 6),
+        .map(normalizeTargetCode)
+        .filter(Boolean),
     ),
   ].slice(0, MAX_STOCK_QUERY)
   if (uniq.length === 0) return { stocks: [] }
@@ -942,8 +977,8 @@ export const queryCapitalDirection = async (
     ...new Set(
       String(codes ?? '')
         .split(',')
-        .map((c) => c.trim().replace(/\D/g, ''))
-        .filter((c) => c.length === 6),
+        .map(normalizeTargetCode)
+        .filter(Boolean),
     ),
   ].slice(0, MAX_STOCK_QUERY)
   if (uniq.length === 0) return { items: [] }
@@ -962,7 +997,8 @@ export const queryCapitalDirection = async (
       } catch {
         bars = []
       }
-      if (bars.length < 10) {
+      // 腾讯兜底仅支持个股/基金代码（无板块符号），板块跳过以省一次无效请求。
+      if (bars.length < 10 && !SECTOR_CODE_RE.test(code)) {
         try {
           const fallback = await fetchTencentMinuteBars(code, { timeoutMs })
           if (fallback.length >= 10) bars = fallback

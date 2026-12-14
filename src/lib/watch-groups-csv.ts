@@ -108,12 +108,13 @@ export const parseWatchGroupsCsv = (text: string): ParsedWatchGroups => {
     const key = name.toLocaleLowerCase()
     if (!groups.has(key)) groups.set(key, { name, stocks: new Map() })
     if (!rawCode) continue
-    if (!/^\d{6}$/.test(rawCode)) {
+    if (!/^(?:\d{6}|BK\d{4})$/i.test(rawCode)) {
       invalidCount += 1
       continue
     }
+    const code = /^BK\d{4}$/i.test(rawCode) ? rawCode.toUpperCase() : rawCode
     const stockName = nameColumn >= 0 ? (row[nameColumn] ?? '').trim() : ''
-    groups.get(key)?.stocks.set(rawCode, stockName)
+    groups.get(key)?.stocks.set(code, stockName)
   }
   if (groups.size === 0) throw new Error('没有找到有效的分组名称。')
 

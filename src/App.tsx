@@ -1086,8 +1086,20 @@ const pressureView = (v: number | null) =>
 const netColor = (v: number | null) =>
   v === null ? 'inherit' : v > 0 ? '#ef4444' : v < 0 ? '#22c55e' : 'inherit'
 
-/** 6 位代码 → 东方财富 secid：沪市股票、5 开头 ETF 与沪 B 用 1.，其余用 0. */
-const stockCodeToSecid = (code: string) => (/^[569]/.test(code) ? `1.${code}` : `0.${code}`)
+/** 板块代码：东财「BK + 4 位数字」，统一在 90 市场（如 银行 BK0475）。 */
+const SECTOR_CODE_RE = /^BK\d{4}$/i
+/** 自选标的代码是否受支持：6 位股票/基金，或板块代码 BKxxxx。 */
+const isTargetCode = (code: string) => /^\d{6}$/.test(code) || SECTOR_CODE_RE.test(code)
+/**
+ * 标的代码 → 东方财富 secid：
+ * 板块 BKxxxx → 90.BKxxxx；沪市股票、5 开头 ETF 与沪 B 用 1.，其余用 0.
+ */
+const stockCodeToSecid = (code: string) =>
+  SECTOR_CODE_RE.test(code)
+    ? `90.${code.toUpperCase()}`
+    : /^[569]/.test(code)
+      ? `1.${code}`
+      : `0.${code}`
 
 const EASTMONEY_JSONP_TIMEOUT_MS = 5_000
 let jsonpSeq = 0
@@ -1148,7 +1160,7 @@ const toNullableNumber = (value: unknown): number | null => {
 const fetchStockFlowDirect = async (
   codes: string[],
 ): Promise<StockCapitalFlowPayload | null> => {
-  const uniq = [...new Set(codes.filter((code) => /^\d{6}$/.test(code)))]
+  const uniq = [...new Set(codes.filter((code) => isTargetCode(code)))]
   if (uniq.length === 0) return null
   const secids = uniq.map(stockCodeToSecid).join(',')
   const json = await jsonpJson<{ data?: { diff?: EastmoneyDiffRow[] } }>(
@@ -1290,7 +1302,7 @@ const fetchMinuteBarsDirect = async (code: string): Promise<MinuteBar[]> => {
 const fetchCapitalDirectionDirect = async (
   codes: string[],
 ): Promise<CapitalDirectionPayload | null> => {
-  const uniq = [...new Set(codes.filter((code) => /^\d{6}$/.test(code)))].slice(0, 50)
+  const uniq = [...new Set(codes.filter((code) => isTargetCode(code)))].slice(0, 50)
   if (uniq.length === 0) return null
   const items = await Promise.all(
     uniq.map(async (code) => {
@@ -2492,11 +2504,11 @@ function App() {
   const handleAddWatchStock = async () => {
     const query = watchlistInput.trim()
     if (!query) {
-      setWarning('请输入 6 位股票代码或股票名称。')
+      setWarning('请输入 6 位股票/ETF 代码、板块代码或股票名称。')
       return
     }
-    if (/^\d{6}$/.test(query)) {
-      addWatchStockCode(query)
+    if (isTargetCode(query)) {
+      addWatchStockCode(SECTOR_CODE_RE.test(query) ? query.toUpperCase() : query)
       return
     }
 
@@ -2511,7 +2523,7 @@ function App() {
       if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`)
       const matches = payload.stocks ?? []
       if (matches.length === 0) {
-        setWarning(`没有找到「${query}」对应的 A 股或场内基金，请检查名称或代码。`)
+        setWarning(`没有找到「${query}」对应的 A 股、场内基金或板块，请检查名称或代码。`)
       } else if (matches.length === 1) {
         addWatchStockCode(matches[0].code, matches[0].name)
       } else {
@@ -3879,7 +3891,7 @@ function App() {
           </div>
         )}
         <p className="helper-text">
-          可输入 6 位股票/ETF 代码或名称；名称匹配多个标的时请选择正确项。「未分组」不限数量，其他标签每组最多{' '}
+          可输入 6 位股票/ETF 代码、板块代码（如 BK0475）或名称；名称匹配多个标的时请选择正确项。「未分组」不限数量，其他标签每组最多{' '}
           {MAX_GROUP_STOCKS} 个标的；分组与自选列表保存在本地浏览器。
         </p>
 

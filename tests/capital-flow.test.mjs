@@ -4,6 +4,8 @@ import {
   classifyCapitalDirection,
   clvOf,
   filterStockSuggestions,
+  isTargetCode,
+  normalizeTargetCode,
   windowPressure,
 } from '../server/capital-flow.mjs'
 
@@ -54,8 +56,10 @@ test('capital direction applies strict thresholds and handles missing values', (
   assert.equal(classifyCapitalDirection(null), 'unknown')
 })
 
-test('stock search keeps valid A-share, fund and Classify 23 suggestions only', () => {
+test('stock search keeps valid A-share, fund, Classify 23 and sector suggestions only', () => {
   const results = filterStockSuggestions([
+    { Classify: 'BK', Code: 'BK0475', Name: '银行Ⅱ', QuoteID: '90.BK0475' },
+    { Classify: 'BK', Code: 'BK0475', Name: '错误板块', QuoteID: '1.BK0475' },
     { Classify: '23', Code: '688347', Name: '华虹宏力', QuoteID: '1.688347' },
     { Classify: 'AStock', Code: '600000', Name: '浦发银行', QuoteID: '1.600000' },
     { Classify: 'Fund', Code: '159915', Name: '创业板 ETF', QuoteID: '0.159915' },
@@ -68,8 +72,25 @@ test('stock search keeps valid A-share, fund and Classify 23 suggestions only', 
   ])
 
   assert.deepEqual(results, [
+    { code: 'BK0475', name: '银行Ⅱ', category: '板块' },
     { code: '688347', name: '华虹宏力', category: 'A股' },
     { code: '600000', name: '浦发银行', category: 'A股' },
     { code: '159915', name: '创业板 ETF', category: 'ETF/基金' },
   ])
+})
+
+test('target code accepts 6-digit stocks and BKxxxx sector codes only', () => {
+  assert.equal(isTargetCode('600036'), true)
+  assert.equal(isTargetCode('BK0475'), true)
+  assert.equal(isTargetCode('bk0475'), true)
+  assert.equal(isTargetCode('BK12345'), false)
+  assert.equal(isTargetCode('6000'), false)
+  assert.equal(isTargetCode(''), false)
+
+  assert.equal(normalizeTargetCode('600036'), '600036')
+  assert.equal(normalizeTargetCode('sz600036'), '600036')
+  assert.equal(normalizeTargetCode('bk0475'), 'BK0475')
+  assert.equal(normalizeTargetCode(' BK1283 '), 'BK1283')
+  assert.equal(normalizeTargetCode('bad'), '')
+  assert.equal(normalizeTargetCode('BK12345'), '')
 })
