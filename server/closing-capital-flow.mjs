@@ -361,6 +361,15 @@ export const getStockCapitalFlowForRequest = async ({
 } = {}) => {
   if (!isTradingHours(at)) return getUserCloseSnapshot(userId, codes, at.getTime())
   const payload = await query(codes)
+  // 集合竞价早期（09:15–09:25）上游可能尚未给出有效最新价，
+  // 此时回退到收盘快照，避免开盘前整表显示为空。
+  const hasQuote = payload.stocks?.some((stock) => stock.price !== null && stock.price > 0)
+  if (!hasQuote) {
+    const snapshot = getUserCloseSnapshot(userId, codes, at.getTime())
+    if (snapshot?.stocks?.some((stock) => stock.price !== null && stock.price > 0)) {
+      return snapshot
+    }
+  }
   if (realtimeEnabled && userId) {
     saveLastGoodUserStockFlow(userId, payload.stocks, chinaDate(at))
   }
@@ -381,6 +390,11 @@ export const getCapitalDirectionForRequest = async ({
     return query(codes)
   }
   const payload = await query(codes)
+  // 开盘前上游暂无分时数据时回退到收盘快照，避免方向面板在集合竞价期间整块为空。
+  if (!payload.items?.some((item) => item.norm !== null)) {
+    const snapshot = getUserCloseSnapshot(userId, codes, at.getTime()).direction
+    if (snapshot.items?.some((item) => item.norm !== null)) return snapshot
+  }
   if (realtimeEnabled && userId) {
     saveLastGoodUserDirection(userId, payload.items, chinaDate(at))
   }
