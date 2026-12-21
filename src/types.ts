@@ -233,6 +233,32 @@ export type IndustryCycleResponse = {
   industries: number
 }
 
+/** 后台构建进度（无缓存首次生成时返回） */
+export type MarketValuationProgress = {
+  done: number
+  total: number
+  startedAt: number
+  error: string | null
+}
+
+/** 全市场 PB 月度序列响应（/api/market-valuation） */
+export type MarketValuationResponse = {
+  /** ready=可直接使用；building=后台生成中；error=生成失败 */
+  status: 'ready' | 'building' | 'error'
+  /** 序列对应的交易日列表，格式 YYYY-MM-DD */
+  dates: string[]
+  /** 市值加权全市场 PB */
+  weighted: (number | null)[]
+  /** 全市场个股 PB 中位数 */
+  median: (number | null)[]
+  /** 当月参与统计的个股数量 */
+  count: number[]
+  cached: boolean
+  timestamp: number
+  months: number
+  progress: MarketValuationProgress | null
+}
+
 /** 由月度 PB 序列归纳出的周期特征 */
 export type CycleStats = {
   /** 有效月份数 */

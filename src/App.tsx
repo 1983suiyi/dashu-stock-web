@@ -22,6 +22,8 @@ import {
   scoreCyclicality,
 } from './lib/cycle'
 import { IndustryCycleChart } from './components/IndustryCycleChart'
+import { MarketValuationSection } from './components/MarketValuationChart'
+import { ValuationZoneBanner } from './components/ValuationZoneBanner'
 import { StockValuationChart } from './components/StockValuationChart'
 import { BullBearSection } from './components/BullBearSection'
 import { CapitalFlowLineChart } from './components/CapitalFlowLineChart'
@@ -29,6 +31,15 @@ import { UserMenu } from './auth/UserMenu'
 import { useSession } from './auth/session'
 import { syncSave } from './auth/sync'
 import { apiGet, apiSend } from './auth/api'
+import { fetchMarketValuation } from './lib/market-valuation'
+import {
+  disablePush,
+  enablePush,
+  getPushState,
+  isPushSupported,
+  resyncPushSubscription,
+  type PushState,
+} from './lib/push'
 import {
   buildAiHighlights,
   explainStockExclusion,
@@ -66,6 +77,7 @@ import type {
   PortfolioHolding,
   CycleStats,
   IndustryCycleResponse,
+  MarketValuationResponse,
   ScoredStock,
   StockRecord,
   StockValuationResponse,
@@ -130,6 +142,7 @@ type WorkspaceView =
   | 'portfolioSummary'
   | 'industries'
   | 'cycle'
+  | 'valuation'
   | 'bullbear'
   | 'archives'
   | 'ai'
@@ -239,6 +252,7 @@ const navItems: Array<{ key: WorkspaceView; label: string }> = [
   { key: 'portfolioSummary', label: '持仓汇总' },
   { key: 'industries', label: '细分行业' },
   { key: 'cycle', label: '周期行业' },
+  { key: 'valuation', label: '市场估值' },
   { key: 'bullbear', label: '牛熊阶段' },
   { key: 'archives', label: '归档' },
   { key: 'ai', label: 'AI' },
@@ -1602,9 +1616,11 @@ function App() {
   const [alertDraft, setAlertDraft] = useState<AlertDraft>(() => emptyAlertDraft())
   const [alertError, setAlertError] = useState('')
   const [alertToasts, setAlertToasts] = useState<PriceAlertToast[]>([])
-  const [notificationPermission, setNotificationPermission] = useState<
-    'unsupported' | NotificationPermission
-  >(() => (typeof Notification === 'undefined' ? 'unsupported' : Notification.permission))
+  // 后台推送（浏览器关闭后仍可提醒）：订阅状态与操作中的提示
+  const [pushState, setPushState] = useState<PushState>('default')
+  const [pushBusy, setPushBusy] = useState(false)
+  const [pushMessage, setPushMessage] = useState('')
+  const pushSubscribedRef = useRef(false)
   const alertFiredRef = useRef<AlertFiredState>(loadAlertFiredState())
   const activeGroup = watchGroups.find((g) => g.id === activeGroupId) ?? watchGroups[0] ?? null
   const namedGroupCount = watchGroups.filter((group) => group.id !== UNASSIGNED_GROUP_ID).length
@@ -1658,6 +1674,16 @@ function App() {
   const [industryCycleLoading, setIndustryCycleLoading] = useState(true)
   const [industryCycleError, setIndustryCycleError] = useState<string | null>(null)
   const [industryCycleFetchAttempt, setIndustryCycleFetchAttempt] = useState(0)
+  const [marketValuation, setMarketValuation] = useState<MarketValuationResponse | null>(null)
+  const [marketValuationLoading, setMarketValuationLoading] = useState(false)
+  const [marketValuationError, setMarketValuationError] = useState<string | null>(null)
+  const [marketValuationProgress, setMarketValuationProgress] = useState<{
+    done: number
+    total: number
+  } | null>(null)
+  const [marketValuationFetchAttempt, setMarketValuationFetchAttempt] = useState(0)
+  /** 标记下一次拉取是否走「重试」（构建失败后由用户触发） */
+  const marketValuationRetryRef = useRef(false)
   const [cycleQuery, setCycleQuery] = useState('')
   const [cycleSelectValue, setCycleSelectValue] = useState('')
   const [cycleOnlyCyclical, setCycleOnlyCyclical] = useState(true)
@@ -1804,6 +1830,54 @@ function App() {
       cancelled = true
     }
   }, [industryCycleFetchAttempt])
+
+  // 拉取服务端缓存的全市场 PB 月度序列。首次无缓存时服务端会后台构建，
+  // 这里轮询进度并展示提示，避免长时间白屏；有缓存时一次请求即返回。
+  useEffect(() => {
+    if (activeView !== 'valuation') return
+    let cancelled = false
+    let timer: number | undefined
+    setMarketValuationLoading(true)
+    setMarketValuationError(null)
+
+    const load = async (retry: boolean) => {
+      try {
+        const data = await fetchMarketValuation(retry)
+        if (cancelled) return
+        if (data.status === 'ready') {
+          setMarketValuation(data)
+          setMarketValuationProgress(null)
+          setMarketValuationLoading(false)
+          return
+        }
+        if (data.status === 'building') {
+          setMarketValuationProgress({
+            done: data.progress?.done ?? 0,
+            total: data.progress?.total ?? 0,
+          })
+          timer = window.setTimeout(() => void load(false), 2000)
+          return
+        }
+        setMarketValuationError(data.progress?.error ?? '市场估值序列生成失败')
+        setMarketValuationLoading(false)
+      } catch (error) {
+        if (!cancelled) {
+          setMarketValuationError(
+            error instanceof Error ? error.message : '市场估值序列加载失败，请稍后重试',
+          )
+          setMarketValuationLoading(false)
+        }
+      }
+    }
+
+    void load(marketValuationRetryRef.current)
+    marketValuationRetryRef.current = false
+
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [activeView, marketValuationFetchAttempt])
 
   useEffect(() => {
     syncSave('cash', cashBalance)
@@ -2522,6 +2596,25 @@ function App() {
     syncSave('watchAlerts', watchAlerts)
   }, [watchAlerts])
 
+  // 后台推送：页面加载时静默重同步订阅（浏览器可能轮换 endpoint），并刷新订阅状态
+  useEffect(() => {
+    if (!isPushSupported()) {
+      setPushState('unsupported')
+      return
+    }
+    let cancelled = false
+    void (async () => {
+      await resyncPushSubscription()
+      const state = await getPushState()
+      if (cancelled) return
+      pushSubscribedRef.current = state === 'subscribed'
+      setPushState(state)
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   useEffect(() => {
     if (!user?.realtimeEnabled) return
     const codes = [...new Set(watchGroups.flatMap((group) => group.codes))]
@@ -2683,7 +2776,12 @@ function App() {
     setAlertToasts((prev) => [...newToasts, ...prev].slice(0, 8))
     for (const toast of newToasts) {
       try {
-        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        // 已开启后台推送时，系统通知由 Service Worker 统一弹出，避免重复提醒
+        if (
+          !pushSubscribedRef.current &&
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted'
+        ) {
           new Notification(toast.title, { body: toast.body })
         }
       } catch {
@@ -2836,13 +2934,30 @@ function App() {
     closeAlertEditor()
   }
 
-  const requestNotificationPermission = async () => {
-    if (typeof Notification === 'undefined') return
+  // 开启/关闭后台推送：开启后关闭浏览器也能收到提醒
+  const handleTogglePush = async () => {
+    if (pushBusy) return
+    setPushBusy(true)
+    setPushMessage('')
     try {
-      const permission = await Notification.requestPermission()
-      setNotificationPermission(permission)
-    } catch {
-      // 忽略权限申请失败
+      if (pushState === 'subscribed') {
+        await disablePush()
+        pushSubscribedRef.current = false
+        setPushState(await getPushState())
+        setPushMessage('已关闭后台推送。')
+      } else {
+        const result = await enablePush()
+        if (result.ok) {
+          pushSubscribedRef.current = true
+          setPushState('subscribed')
+          setPushMessage('已开启后台推送：关闭浏览器后仍会收到提醒。')
+        } else {
+          setPushMessage(result.message ?? '开启后台推送失败。')
+          setPushState(await getPushState())
+        }
+      }
+    } finally {
+      setPushBusy(false)
     }
   }
 
@@ -4177,29 +4292,40 @@ function App() {
                 </label>
               </div>
               <div className="alert-permission-row">
-                <span className="alert-permission-label">浏览器通知</span>
-                <span className={`alert-permission-badge ${notificationPermission}`}>
-                  {notificationPermission === 'granted'
-                    ? '已开启'
-                    : notificationPermission === 'denied'
-                      ? '已被浏览器拒绝'
-                      : notificationPermission === 'unsupported'
-                        ? '当前浏览器不支持'
-                        : '未开启（仅页内提醒）'}
+                <span className="alert-permission-label">后台推送</span>
+                <span className={`alert-permission-badge ${pushState}`}>
+                  {pushState === 'subscribed'
+                    ? '已开启（关闭浏览器也能提醒）'
+                    : pushState === 'granted'
+                      ? '已授权，待订阅'
+                      : pushState === 'denied'
+                        ? '已被浏览器拒绝'
+                        : pushState === 'unsupported'
+                          ? '当前浏览器不支持'
+                          : '未开启（仅页内提醒）'}
                 </span>
-                {notificationPermission === 'denied' && (
-                  <span className="alert-permission-hint">请在浏览器站点设置中允许通知</span>
-                )}
-                {notificationPermission === 'default' && (
+                {pushState === 'denied' ? (
+                  <span className="alert-permission-hint">
+                    请在浏览器站点设置中允许通知后重试
+                  </span>
+                ) : pushState === 'unsupported' ? (
+                  <span className="alert-permission-hint">需 HTTPS；手机端可「添加到主屏幕」后开启</span>
+                ) : (
                   <button
                     type="button"
                     className="button-secondary"
-                    onClick={requestNotificationPermission}
+                    disabled={pushBusy}
+                    onClick={handleTogglePush}
                   >
-                    开启浏览器通知
+                    {pushBusy
+                      ? '处理中…'
+                      : pushState === 'subscribed'
+                        ? '关闭后台推送'
+                        : '开启后台推送'}
                   </button>
                 )}
               </div>
+              {pushMessage && <p className="helper-text">{pushMessage}</p>}
               {alertError && <p className="helper-text error">{alertError}</p>}
               <div className="action-row alert-dialog-actions">
                 <button type="button" onClick={handleSaveAlert}>
@@ -4954,6 +5080,19 @@ function App() {
                   <strong>PE / PB 历史走势</strong>
                   <span>季度采样，虚线为历史最低 / 最高</span>
                 </div>
+                <p className="diag-copy">
+                  <strong>PB 怎么看：</strong>
+                  PB（市净率）= 股价 ÷ 每股净资产，越低越接近按账面净资产价买入。页面中的「距 PB 底」指当前 PB
+                  相对所属细分行业历史最低正 PB 的抬升幅度，越接近 0 越贴近行业底部（越便宜）。下方走势的
+                  <strong>历史分位</strong>表示当前 PB 在自身历史中的位置：分位低（≤30%）偏便宜、高（≥70%）偏贵；
+                  公司净资产为负或长期亏损时，PB 参考意义有限。
+                </p>
+                {stockValuation && (
+                  <ValuationZoneBanner
+                    percentile={stockValuation.pbPercentile}
+                    subject="该股"
+                  />
+                )}
                 {stockValuationLoading ? (
                   <p className="helper-text">估值历史加载中…</p>
                 ) : stockValuationError ? (
@@ -5807,6 +5946,10 @@ function App() {
                   </strong>
                 </article>
               </div>
+              <ValuationZoneBanner
+                percentile={selectedCycleRow.stats.percentile}
+                subject="该行业"
+              />
               <IndustryCycleChart
                 industry={selectedCycleRow.industry}
                 dates={industryCycle.dates}
@@ -5882,6 +6025,64 @@ function App() {
             </div>
           )}
         </>
+      )}
+    </section>
+  )
+
+  const valuationSection = (
+    <section className="panel">
+      {marketValuation === null ? (
+        <div
+          className="cycle-load-status"
+          role={marketValuationError ? 'alert' : 'status'}
+        >
+          <div className="section-title">
+            <h2>市场估值</h2>
+            <p>
+              以沪深全 A 个股按月聚合出市场 PB 曲线。一句话读懂：市场 PB 越低代表整体相对账面净资产越
+              「便宜」，越高越「贵」；重点看历史分位，分位低适合逢低多投，分位高则应控制仓位、别追高。
+              可拖动下方滑块或使用快捷区间查看任意时段。
+            </p>
+          </div>
+          <p className={marketValuationError ? 'helper-text error' : 'helper-text'}>
+            {marketValuationError
+              ? marketValuationError
+              : marketValuationLoading
+                ? marketValuationProgress && marketValuationProgress.total > 0
+                  ? `正在从数据源生成市场 PB 历史序列（${marketValuationProgress.done}/${marketValuationProgress.total} 个月）…`
+                  : '正在从服务端获取市场 PB 历史序列，首次生成需拉取历史月度数据，请稍候…'
+                : '准备加载市场 PB 历史序列…'}
+          </p>
+          {!marketValuationError && (
+            <div className="mv-progress" aria-hidden="true">
+              <div
+                className="mv-progress-bar"
+                style={{
+                  width:
+                    marketValuationProgress && marketValuationProgress.total > 0
+                      ? `${Math.round(
+                          (marketValuationProgress.done / marketValuationProgress.total) * 100,
+                        )}%`
+                      : '12%',
+                }}
+              />
+            </div>
+          )}
+          {marketValuationError && (
+            <button
+              type="button"
+              className="button-secondary"
+              onClick={() => {
+                marketValuationRetryRef.current = true
+                setMarketValuationFetchAttempt((attempt) => attempt + 1)
+              }}
+            >
+              重试加载
+            </button>
+          )}
+        </div>
+      ) : (
+        <MarketValuationSection data={marketValuation} />
       )}
     </section>
   )
@@ -5987,6 +6188,7 @@ function App() {
         {activeView === 'portfolioSummary' && portfolioSummarySection}
         {activeView === 'industries' && industriesSection}
         {activeView === 'cycle' && cycleSection}
+        {activeView === 'valuation' && valuationSection}
         {activeView === 'bullbear' && <BullBearSection />}
         {activeView === 'archives' && archivesSection}
         {activeView === 'ai' && aiSection}

@@ -3,6 +3,7 @@ import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { queryIndexSnapshot, queryKline } from './server/kline.mjs'
 import { getIndustryCycle } from './server/industry-cycle.mjs'
+import { getMarketValuation } from './server/market-valuation.mjs'
 import { getStockValuation } from './server/stock-valuation.mjs'
 import { queryIndexHistory } from './server/index-history.mjs'
 import {
@@ -18,6 +19,7 @@ const klineApiPlugin = (): Plugin => ({
   configureServer(server) {
     let stopDailyMarketScheduler: (() => void) | undefined
     let stopClosingFlowScheduler: (() => void) | undefined
+    let stopPriceAlertScheduler: (() => void) | undefined
     server.middlewares.use((req, res, next) => {
       if (!req.url) {
         next()
@@ -88,12 +90,40 @@ const klineApiPlugin = (): Plugin => ({
         return
       }
 
+      if (url.pathname.startsWith('/api/push/')) {
+        import(/* @vite-ignore */ priceAlertUrl())
+          .then(({ handlePriceAlertRoute }) =>
+            handlePriceAlertRoute(req as never, res as never, url),
+          )
+          .catch((error: unknown) =>
+            sendJson(500, {
+              ok: false,
+              error: {
+                code: 'INTERNAL',
+                message: error instanceof Error ? error.message : String(error),
+              },
+            }),
+          )
+        return
+      }
+
       if (url.pathname.startsWith('/api/industry-cycle')) {
         getIndustryCycle()
           .then((payload) => sendJson(200, payload))
           .catch((error: unknown) =>
             sendJson(500, {
               error: `行业周期计算异常：${error instanceof Error ? error.message : String(error)}`,
+            }),
+          )
+        return
+      }
+
+      if (url.pathname.startsWith('/api/market-valuation')) {
+        getMarketValuation({ retry: url.searchParams.get('retry') === '1' })
+          .then((payload) => sendJson(200, payload))
+          .catch((error: unknown) =>
+            sendJson(500, {
+              error: `市场估值序列异常：${error instanceof Error ? error.message : String(error)}`,
             }),
           )
         return
@@ -230,7 +260,9 @@ const klineApiPlugin = (): Plugin => ({
       process.env.DAILY_MARKET_SCHEDULER_ENABLED === '1'
     const closingSchedulerEnabled =
       process.env.CLOSING_CAPITAL_FLOW_SCHEDULER_ENABLED === '1'
-    if (dailySchedulerEnabled || closingSchedulerEnabled) {
+    const priceAlertSchedulerEnabled =
+      process.env.PRICE_ALERT_SCHEDULER_ENABLED === '1' && !!process.env.VAPID_PUBLIC_KEY
+    if (dailySchedulerEnabled || closingSchedulerEnabled || priceAlertSchedulerEnabled) {
       void (async () => {
         const { startClosingCapitalFlowScheduler } = await import(
           /* @vite-ignore */ closingFlowUrl()
@@ -248,6 +280,10 @@ const klineApiPlugin = (): Plugin => ({
         if (closingSchedulerEnabled) {
           stopClosingFlowScheduler = startClosingCapitalFlowScheduler()
         }
+        if (priceAlertSchedulerEnabled) {
+          const { startPriceAlertScheduler } = await import(/* @vite-ignore */ priceAlertUrl())
+          stopPriceAlertScheduler = startPriceAlertScheduler()
+        }
       })().catch((error: unknown) => {
         console.error('[scheduler] 开发环境调度器启动失败', error)
       })
@@ -256,6 +292,7 @@ const klineApiPlugin = (): Plugin => ({
     server.httpServer?.once('close', () => {
       stopDailyMarketScheduler?.()
       stopClosingFlowScheduler?.()
+      stopPriceAlertScheduler?.()
     })
   },
 })
@@ -267,6 +304,7 @@ const entry = (name: string) => fileURLToPath(new URL(`./${name}`, import.meta.u
 const serverApiUrl = () => new URL('./server/api.mjs', import.meta.url).href
 const dailyMarketUrl = () => new URL('./server/daily-market.mjs', import.meta.url).href
 const closingFlowUrl = () => new URL('./server/closing-capital-flow.mjs', import.meta.url).href
+const priceAlertUrl = () => new URL('./server/price-alert.mjs', import.meta.url).href
 const authUrl = () => new URL('./server/auth.mjs', import.meta.url).href
 
 // https://vitejs.dev/config/
