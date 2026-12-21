@@ -186,6 +186,30 @@ db.exec(`
     created_at    INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+
+  -- Web Push 订阅（浏览器关闭后仍可推送价格/涨跌幅提醒）
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id         INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    endpoint        TEXT    NOT NULL UNIQUE,
+    p256dh          TEXT    NOT NULL,
+    auth            TEXT    NOT NULL,
+    user_agent      TEXT,
+    created_at      INTEGER NOT NULL,
+    last_success_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);
+
+  -- 后台提醒触发记录：同一用户/标的/条件在每个交易日只推送一次
+  CREATE TABLE IF NOT EXISTS price_alert_fired (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    trade_date TEXT    NOT NULL,
+    code       TEXT    NOT NULL,
+    field      TEXT    NOT NULL,
+    fired_at   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, trade_date, code, field)
+  );
+  CREATE INDEX IF NOT EXISTS idx_price_alert_fired_at ON price_alert_fired(fired_at);
 `)
 
 // 迁移：为旧库补充 users.realtime_enabled（实时行情页面开通标记，默认关闭）
@@ -208,6 +232,10 @@ export const cleanupExpired = () => {
   ).run(ts - 24 * 60 * 60 * 1000)
   db.prepare('DELETE FROM rate_limits WHERE window_start < ?').run(
     ts - 2 * 24 * 60 * 60 * 1000,
+  )
+  // 后台提醒触发记录只需保留近 30 天，避免长期累积
+  db.prepare('DELETE FROM price_alert_fired WHERE fired_at < ?').run(
+    ts - 30 * 24 * 60 * 60 * 1000,
   )
 }
 

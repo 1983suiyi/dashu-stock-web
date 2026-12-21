@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { queryIndexSnapshot, queryKline } from './kline.mjs'
 import { getPbFloors } from './pb-floor.mjs'
 import { getIndustryCycle } from './industry-cycle.mjs'
+import { getMarketValuation } from './market-valuation.mjs'
 import { getStockValuation } from './stock-valuation.mjs'
 import { queryIndexHistory } from './index-history.mjs'
 import {
@@ -27,6 +28,10 @@ import {
   handleDailyMarketRoute,
   startDailyMarketScheduler,
 } from './daily-market.mjs'
+import {
+  handlePriceAlertRoute,
+  startPriceAlertScheduler,
+} from './price-alert.mjs'
 
 const PORT = Number(process.env.PORT || 8787)
 const HOST = process.env.HOST || '0.0.0.0'
@@ -110,6 +115,8 @@ const server = createServer(async (req, res) => {
 
   if (await handleDailyMarketRoute(req, res, url)) return
 
+  if (await handlePriceAlertRoute(req, res, url)) return
+
   if (url.pathname === '/api/kline') {
     try {
       const payload = await queryKline(
@@ -149,6 +156,20 @@ const server = createServer(async (req, res) => {
     } catch (error) {
       sendJson(res, 500, {
         error: `行业周期计算异常：${error instanceof Error ? error.message : String(error)}`,
+      })
+    }
+    return
+  }
+
+  if (url.pathname === '/api/market-valuation') {
+    try {
+      const result = await getMarketValuation({
+        retry: url.searchParams.get('retry') === '1',
+      })
+      sendJson(res, 200, result)
+    } catch (error) {
+      sendJson(res, 500, {
+        error: `市场估值序列异常：${error instanceof Error ? error.message : String(error)}`,
       })
     }
     return
@@ -260,6 +281,7 @@ const server = createServer(async (req, res) => {
 
 startDailyMarketScheduler()
 startClosingCapitalFlowScheduler()
+startPriceAlertScheduler()
 
 server.listen(PORT, HOST, () => {
   console.log(`大数选股服务已启动: http://${HOST}:${PORT}`)

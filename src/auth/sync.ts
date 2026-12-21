@@ -17,6 +17,7 @@ const KEY_TO_KIND: Record<string, string> = {
   'dashu-capital-events': 'capitalEvents',
   'dashu-workspace-archives': 'archives',
   'dashu-realtime-watchgroups': 'watchGroups',
+  'dashu-realtime-watch-alerts': 'watchAlerts',
 }
 
 const ALL_KINDS = Object.values(KEY_TO_KIND)

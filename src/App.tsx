@@ -22,6 +22,8 @@ import {
   scoreCyclicality,
 } from './lib/cycle'
 import { IndustryCycleChart } from './components/IndustryCycleChart'
+import { MarketValuationSection } from './components/MarketValuationChart'
+import { ValuationZoneBanner } from './components/ValuationZoneBanner'
 import { StockValuationChart } from './components/StockValuationChart'
 import { BullBearSection } from './components/BullBearSection'
 import { CapitalFlowLineChart } from './components/CapitalFlowLineChart'
@@ -29,6 +31,15 @@ import { UserMenu } from './auth/UserMenu'
 import { useSession } from './auth/session'
 import { syncSave } from './auth/sync'
 import { apiGet, apiSend } from './auth/api'
+import { fetchMarketValuation } from './lib/market-valuation'
+import {
+  disablePush,
+  enablePush,
+  getPushState,
+  isPushSupported,
+  resyncPushSubscription,
+  type PushState,
+} from './lib/push'
 import {
   buildAiHighlights,
   explainStockExclusion,
@@ -66,6 +77,7 @@ import type {
   PortfolioHolding,
   CycleStats,
   IndustryCycleResponse,
+  MarketValuationResponse,
   ScoredStock,
   StockRecord,
   StockValuationResponse,
@@ -130,6 +142,7 @@ type WorkspaceView =
   | 'portfolioSummary'
   | 'industries'
   | 'cycle'
+  | 'valuation'
   | 'bullbear'
   | 'archives'
   | 'ai'
@@ -239,6 +252,7 @@ const navItems: Array<{ key: WorkspaceView; label: string }> = [
   { key: 'portfolioSummary', label: '持仓汇总' },
   { key: 'industries', label: '细分行业' },
   { key: 'cycle', label: '周期行业' },
+  { key: 'valuation', label: '市场估值' },
   { key: 'bullbear', label: '牛熊阶段' },
   { key: 'archives', label: '归档' },
   { key: 'ai', label: 'AI' },
@@ -925,6 +939,10 @@ const STOCK_FLOW_REFRESH_MS = 30_000
 /** 「实时行情」页自选分组的本地存储键 */
 const WATCH_GROUPS_KEY = 'dashu-realtime-watchgroups'
 const WATCH_GROUP_DEVICE_ID_KEY = 'dashu-realtime-watch-device-id'
+/** 「实时行情」页价格/涨跌幅提醒配置的本地存储键（随账号云同步） */
+const WATCH_ALERTS_KEY = 'dashu-realtime-watch-alerts'
+/** 提醒触发记录：记录当天已提醒过的条件，仅存本地，每个条件当天只提醒一次 */
+const WATCH_ALERT_STATE_KEY = 'dashu-realtime-watch-alert-state'
 /** 旧版扁平自选列表的存储键（仅用于迁移） */
 const REALTIME_WATCHLIST_KEY = 'dashu-realtime-watchlist'
 /** 系统分组：收纳尚未分配到命名标签的标的 */
@@ -947,6 +965,40 @@ type StockCapitalFlowItem = {
 
 type StockCapitalFlowPayload = {
   stocks: StockCapitalFlowItem[]
+}
+
+/** 价格/涨跌幅提醒：每个标的可同时设置多个条件，null 表示不启用 */
+type WatchAlert = {
+  /** 目标价：最新价涨到或高于该价时提醒 */
+  targetPriceUp: number | null
+  /** 目标价：最新价跌到或低于该价时提醒 */
+  targetPriceDown: number | null
+  /** 当日涨幅达到该百分比（含）时提醒，如 5 表示 +5% */
+  gainPct: number | null
+  /** 当日跌幅达到该百分比（含）时提醒，如 3 表示 -3%，此处存正数 */
+  lossPct: number | null
+}
+
+/** 提醒条件字段名 */
+type AlertFieldKey = 'targetPriceUp' | 'targetPriceDown' | 'gainPct' | 'lossPct'
+
+/** 按标的代码索引的提醒配置 */
+type WatchAlertMap = Record<string, WatchAlert>
+
+/** 提醒触发记录：按交易日重置，同一条件当天只触发一次 */
+type AlertFiredState = {
+  date: string
+  fired: Record<string, Partial<Record<AlertFieldKey, true>>>
+}
+
+/** 提醒设置弹层中的输入草稿（字符串便于受控输入） */
+type AlertDraft = Record<AlertFieldKey, string>
+
+/** 页内浮层提醒卡片 */
+type PriceAlertToast = {
+  id: string
+  title: string
+  body: string
 }
 
 /** 资金方向估算方向枚举 */
@@ -1072,6 +1124,90 @@ const loadWatchGroupDeviceId = () => {
   } catch {
     return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
   }
+}
+
+/** 本地日历日 YYYY-MM-DD，用于重置「当日只提醒一次」的触发记录 */
+const localDateKey = () => {
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+}
+
+/** 空提醒草稿 */
+const emptyAlertDraft = (): AlertDraft => ({
+  targetPriceUp: '',
+  targetPriceDown: '',
+  gainPct: '',
+  lossPct: '',
+})
+
+/** 提醒配置 → 输入草稿 */
+const alertToDraft = (alert: WatchAlert | undefined): AlertDraft => ({
+  targetPriceUp: alert?.targetPriceUp != null ? String(alert.targetPriceUp) : '',
+  targetPriceDown: alert?.targetPriceDown != null ? String(alert.targetPriceDown) : '',
+  gainPct: alert?.gainPct != null ? String(alert.gainPct) : '',
+  lossPct: alert?.lossPct != null ? String(alert.lossPct) : '',
+})
+
+/** 是否配置了至少一个提醒条件 */
+const hasAnyAlert = (alert: WatchAlert | undefined): boolean =>
+  !!alert &&
+  (alert.targetPriceUp != null ||
+    alert.targetPriceDown != null ||
+    alert.gainPct != null ||
+    alert.lossPct != null)
+
+/** 读取本地提醒配置 */
+const loadWatchAlerts = (): WatchAlertMap => {
+  try {
+    const raw = localStorage.getItem(WATCH_ALERTS_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const toNumber = (value: unknown): number | null =>
+      typeof value === 'number' && Number.isFinite(value) ? value : null
+    const result: WatchAlertMap = {}
+    for (const [code, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue
+      const record = value as Record<string, unknown>
+      result[code] = {
+        targetPriceUp: toNumber(record.targetPriceUp),
+        targetPriceDown: toNumber(record.targetPriceDown),
+        gainPct: toNumber(record.gainPct),
+        lossPct: toNumber(record.lossPct),
+      }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+/** 读取提醒触发记录（跨刷新保留，避免重复提醒） */
+const loadAlertFiredState = (): AlertFiredState => {
+  try {
+    const raw = localStorage.getItem(WATCH_ALERT_STATE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown
+      if (parsed && typeof parsed === 'object') {
+        const record = parsed as { date?: unknown; fired?: unknown }
+        if (
+          typeof record.date === 'string' &&
+          record.fired &&
+          typeof record.fired === 'object' &&
+          !Array.isArray(record.fired)
+        ) {
+          return {
+            date: record.date,
+            fired: record.fired as AlertFiredState['fired'],
+          }
+        }
+      }
+    }
+  } catch {
+    // 解析失败回退为空记录
+  }
+  return { date: '', fired: {} }
 }
 
 /** 净额（元）→ 亿元展示，缺失显示「—」 */
@@ -1474,6 +1610,18 @@ function App() {
   // 资金方向估算（实验性代理指标）：与个股资金流同一分组、同一刷新节奏
   const [capitalDirection, setCapitalDirection] = useState<CapitalDirectionPayload | null>(null)
   const [capitalDirectionUpdatedAt, setCapitalDirectionUpdatedAt] = useState<Date | null>(null)
+  // 价格/涨跌幅提醒：配置随账号云同步，触发记录仅存本地（每个条件当天只提醒一次）
+  const [watchAlerts, setWatchAlerts] = useState<WatchAlertMap>(() => loadWatchAlerts())
+  const [alertEditingCode, setAlertEditingCode] = useState('')
+  const [alertDraft, setAlertDraft] = useState<AlertDraft>(() => emptyAlertDraft())
+  const [alertError, setAlertError] = useState('')
+  const [alertToasts, setAlertToasts] = useState<PriceAlertToast[]>([])
+  // 后台推送（浏览器关闭后仍可提醒）：订阅状态与操作中的提示
+  const [pushState, setPushState] = useState<PushState>('default')
+  const [pushBusy, setPushBusy] = useState(false)
+  const [pushMessage, setPushMessage] = useState('')
+  const pushSubscribedRef = useRef(false)
+  const alertFiredRef = useRef<AlertFiredState>(loadAlertFiredState())
   const activeGroup = watchGroups.find((g) => g.id === activeGroupId) ?? watchGroups[0] ?? null
   const namedGroupCount = watchGroups.filter((group) => group.id !== UNASSIGNED_GROUP_ID).length
   const unassignedGroup = watchGroups.find((group) => group.id === UNASSIGNED_GROUP_ID) ?? null
@@ -1526,6 +1674,16 @@ function App() {
   const [industryCycleLoading, setIndustryCycleLoading] = useState(true)
   const [industryCycleError, setIndustryCycleError] = useState<string | null>(null)
   const [industryCycleFetchAttempt, setIndustryCycleFetchAttempt] = useState(0)
+  const [marketValuation, setMarketValuation] = useState<MarketValuationResponse | null>(null)
+  const [marketValuationLoading, setMarketValuationLoading] = useState(false)
+  const [marketValuationError, setMarketValuationError] = useState<string | null>(null)
+  const [marketValuationProgress, setMarketValuationProgress] = useState<{
+    done: number
+    total: number
+  } | null>(null)
+  const [marketValuationFetchAttempt, setMarketValuationFetchAttempt] = useState(0)
+  /** 标记下一次拉取是否走「重试」（构建失败后由用户触发） */
+  const marketValuationRetryRef = useRef(false)
   const [cycleQuery, setCycleQuery] = useState('')
   const [cycleSelectValue, setCycleSelectValue] = useState('')
   const [cycleOnlyCyclical, setCycleOnlyCyclical] = useState(true)
@@ -1672,6 +1830,54 @@ function App() {
       cancelled = true
     }
   }, [industryCycleFetchAttempt])
+
+  // 拉取服务端缓存的全市场 PB 月度序列。首次无缓存时服务端会后台构建，
+  // 这里轮询进度并展示提示，避免长时间白屏；有缓存时一次请求即返回。
+  useEffect(() => {
+    if (activeView !== 'valuation') return
+    let cancelled = false
+    let timer: number | undefined
+    setMarketValuationLoading(true)
+    setMarketValuationError(null)
+
+    const load = async (retry: boolean) => {
+      try {
+        const data = await fetchMarketValuation(retry)
+        if (cancelled) return
+        if (data.status === 'ready') {
+          setMarketValuation(data)
+          setMarketValuationProgress(null)
+          setMarketValuationLoading(false)
+          return
+        }
+        if (data.status === 'building') {
+          setMarketValuationProgress({
+            done: data.progress?.done ?? 0,
+            total: data.progress?.total ?? 0,
+          })
+          timer = window.setTimeout(() => void load(false), 2000)
+          return
+        }
+        setMarketValuationError(data.progress?.error ?? '市场估值序列生成失败')
+        setMarketValuationLoading(false)
+      } catch (error) {
+        if (!cancelled) {
+          setMarketValuationError(
+            error instanceof Error ? error.message : '市场估值序列加载失败，请稍后重试',
+          )
+          setMarketValuationLoading(false)
+        }
+      }
+    }
+
+    void load(marketValuationRetryRef.current)
+    marketValuationRetryRef.current = false
+
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [activeView, marketValuationFetchAttempt])
 
   useEffect(() => {
     syncSave('cash', cashBalance)
@@ -2385,6 +2591,30 @@ function App() {
     syncSave('watchGroups', watchGroups)
   }, [watchGroups])
 
+  // 提醒配置持久化：写本地 + 异步同步云端（多设备共享）
+  useEffect(() => {
+    syncSave('watchAlerts', watchAlerts)
+  }, [watchAlerts])
+
+  // 后台推送：页面加载时静默重同步订阅（浏览器可能轮换 endpoint），并刷新订阅状态
+  useEffect(() => {
+    if (!isPushSupported()) {
+      setPushState('unsupported')
+      return
+    }
+    let cancelled = false
+    void (async () => {
+      await resyncPushSubscription()
+      const state = await getPushState()
+      if (cancelled) return
+      pushSubscribedRef.current = state === 'subscribed'
+      setPushState(state)
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   useEffect(() => {
     if (!user?.realtimeEnabled) return
     const codes = [...new Set(watchGroups.flatMap((group) => group.codes))]
@@ -2477,6 +2707,92 @@ function App() {
     }
   }, [activeView, activeCodesKey])
 
+  // 价格/涨跌幅提醒：随个股资金流刷新评估，命中的条件当天只提醒一次；
+  // 同时展示页内浮层卡片，并在已授权时发送浏览器系统通知。
+  useEffect(() => {
+    if (!stockFlow) return
+    const dateKey = localDateKey()
+    const state = alertFiredRef.current
+    if (state.date !== dateKey) {
+      state.date = dateKey
+      state.fired = {}
+    }
+    const newToasts: PriceAlertToast[] = []
+    for (const item of stockFlow.stocks) {
+      const alert = watchAlerts[item.code]
+      if (!hasAnyAlert(alert)) continue
+      const fired = state.fired[item.code] ?? (state.fired[item.code] = {})
+      const name = item.name ?? stockNameOverrides[item.code] ?? item.code
+      const tryFire = (key: AlertFieldKey, hit: boolean, title: string, body: string) => {
+        if (!hit || fired[key]) return
+        fired[key] = true
+        newToasts.push({
+          id: `${item.code}-${key}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          title,
+          body,
+        })
+      }
+      const price = item.price
+      const changePct = item.changePct
+      if (price != null && alert.targetPriceUp != null) {
+        tryFire(
+          'targetPriceUp',
+          price >= alert.targetPriceUp,
+          `${name} 到达目标价`,
+          `最新价 ${price.toFixed(4)}，已涨到目标价 ${alert.targetPriceUp}。`,
+        )
+      }
+      if (price != null && alert.targetPriceDown != null) {
+        tryFire(
+          'targetPriceDown',
+          price <= alert.targetPriceDown,
+          `${name} 跌破目标价`,
+          `最新价 ${price.toFixed(4)}，已跌到目标价 ${alert.targetPriceDown}。`,
+        )
+      }
+      if (changePct != null && alert.gainPct != null) {
+        tryFire(
+          'gainPct',
+          changePct >= alert.gainPct,
+          `${name} 当日涨幅达标`,
+          `当日涨幅 ${changePct > 0 ? '+' : ''}${changePct.toFixed(2)}%，达到设定 +${alert.gainPct}%。`,
+        )
+      }
+      if (changePct != null && alert.lossPct != null) {
+        tryFire(
+          'lossPct',
+          changePct <= -alert.lossPct,
+          `${name} 当日跌幅达标`,
+          `当日跌幅 ${changePct.toFixed(2)}%，达到设定 -${alert.lossPct}%。`,
+        )
+      }
+    }
+    if (newToasts.length === 0) return
+    try {
+      localStorage.setItem(WATCH_ALERT_STATE_KEY, JSON.stringify(state))
+    } catch {
+      // 触发记录写入失败不影响提醒展示
+    }
+    setAlertToasts((prev) => [...newToasts, ...prev].slice(0, 8))
+    for (const toast of newToasts) {
+      try {
+        // 已开启后台推送时，系统通知由 Service Worker 统一弹出，避免重复提醒
+        if (
+          !pushSubscribedRef.current &&
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted'
+        ) {
+          new Notification(toast.title, { body: toast.body })
+        }
+      } catch {
+        // 系统通知失败静默，页内浮层仍会展示
+      }
+      window.setTimeout(() => {
+        setAlertToasts((prev) => prev.filter((t) => t.id !== toast.id))
+      }, 15_000)
+    }
+  }, [stockFlow, watchAlerts, stockNameOverrides])
+
   const addWatchStockCode = (code: string, name?: string) => {
     if (!activeGroup) return
     if (name) {
@@ -2545,6 +2861,104 @@ function App() {
         g.id === activeGroup.id ? { ...g, codes: g.codes.filter((c) => c !== code) } : g,
       ),
     )
+  }
+
+  const openAlertEditor = (code: string) => {
+    setAlertEditingCode(code)
+    setAlertDraft(alertToDraft(watchAlerts[code]))
+    setAlertError('')
+  }
+
+  const closeAlertEditor = () => {
+    setAlertEditingCode('')
+    setAlertDraft(emptyAlertDraft())
+    setAlertError('')
+  }
+
+  const dismissAlertToast = (id: string) => {
+    setAlertToasts((prev) => prev.filter((toast) => toast.id !== id))
+  }
+
+  // 空字符串或非正数视为不启用；跌幅阈值存正数（输入 3 表示 -3%）
+  const parsePositiveAlertValue = (value: string): number | null => {
+    const trimmed = value.trim()
+    if (trimmed === '') return null
+    const num = Number(trimmed)
+    return Number.isFinite(num) && num > 0 ? num : null
+  }
+
+  const handleSaveAlert = () => {
+    const code = alertEditingCode
+    if (!code) return
+    const rawValues = [
+      alertDraft.targetPriceUp,
+      alertDraft.targetPriceDown,
+      alertDraft.gainPct,
+      alertDraft.lossPct,
+    ]
+    if (rawValues.some((value) => value.trim() !== '' && !Number.isFinite(Number(value.trim())))) {
+      setAlertError('提醒阈值请填写数字，例如 12.35 或 5。')
+      return
+    }
+    const next: WatchAlert = {
+      targetPriceUp: parsePositiveAlertValue(alertDraft.targetPriceUp),
+      targetPriceDown: parsePositiveAlertValue(alertDraft.targetPriceDown),
+      gainPct: parsePositiveAlertValue(alertDraft.gainPct),
+      lossPct: parsePositiveAlertValue(alertDraft.lossPct),
+    }
+    setAlertError('')
+    setWatchAlerts((prev) => {
+      const copy = { ...prev }
+      if (hasAnyAlert(next)) {
+        copy[code] = next
+      } else {
+        delete copy[code]
+      }
+      return copy
+    })
+    // 修改条件后清空该标的的触发记录，让新条件可重新提醒
+    alertFiredRef.current.fired[code] = {}
+    closeAlertEditor()
+  }
+
+  const handleClearAlert = () => {
+    const code = alertEditingCode
+    if (!code) return
+    setWatchAlerts((prev) => {
+      if (!(code in prev)) return prev
+      const copy = { ...prev }
+      delete copy[code]
+      return copy
+    })
+    delete alertFiredRef.current.fired[code]
+    closeAlertEditor()
+  }
+
+  // 开启/关闭后台推送：开启后关闭浏览器也能收到提醒
+  const handleTogglePush = async () => {
+    if (pushBusy) return
+    setPushBusy(true)
+    setPushMessage('')
+    try {
+      if (pushState === 'subscribed') {
+        await disablePush()
+        pushSubscribedRef.current = false
+        setPushState(await getPushState())
+        setPushMessage('已关闭后台推送。')
+      } else {
+        const result = await enablePush()
+        if (result.ok) {
+          pushSubscribedRef.current = true
+          setPushState('subscribed')
+          setPushMessage('已开启后台推送：关闭浏览器后仍会收到提醒。')
+        } else {
+          setPushMessage(result.message ?? '开启后台推送失败。')
+          setPushState(await getPushState())
+        }
+      }
+    } finally {
+      setPushBusy(false)
+    }
   }
 
   const handleMoveWatchStock = (code: string) => {
@@ -3787,6 +4201,151 @@ function App() {
           </div>
         )}
 
+        {alertEditingCode && (
+          <div className="watch-group-delete-overlay">
+            <div
+              className="watch-group-delete-dialog alert-config-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="watch-alert-title"
+            >
+              <div className="alert-dialog-head">
+                <div>
+                  <strong id="watch-alert-title">设置提醒</strong>
+                  <span className="alert-dialog-subject">
+                    {stockFlow?.stocks.find((s) => s.code === alertEditingCode)?.name ??
+                      stockNameOverrides[alertEditingCode] ??
+                      alertEditingCode}
+                    {' · '}
+                    {alertEditingCode}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="alert-dialog-close"
+                  onClick={closeAlertEditor}
+                  aria-label="关闭"
+                >
+                  ×
+                </button>
+              </div>
+              <p className="alert-dialog-desc">
+                价格或涨跌幅达到阈值时，页面右下角会弹出提醒卡片；开启浏览器通知后还会收到系统推送。
+                每个条件<strong>当日只提醒一次</strong>，留空表示不启用该项。
+              </p>
+              <div className="alert-config-grid">
+                <label>
+                  <span>目标价（涨到或高于）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    inputMode="decimal"
+                    value={alertDraft.targetPriceUp}
+                    onChange={(event) =>
+                      setAlertDraft((prev) => ({ ...prev, targetPriceUp: event.target.value }))
+                    }
+                    placeholder="如 12.35"
+                  />
+                </label>
+                <label>
+                  <span>目标价（跌到或低于）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    inputMode="decimal"
+                    value={alertDraft.targetPriceDown}
+                    onChange={(event) =>
+                      setAlertDraft((prev) => ({ ...prev, targetPriceDown: event.target.value }))
+                    }
+                    placeholder="如 9.8"
+                  />
+                </label>
+                <label>
+                  <span>当日涨幅达到（%）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    inputMode="decimal"
+                    value={alertDraft.gainPct}
+                    onChange={(event) =>
+                      setAlertDraft((prev) => ({ ...prev, gainPct: event.target.value }))
+                    }
+                    placeholder="如 5 表示 +5%"
+                  />
+                </label>
+                <label>
+                  <span>当日跌幅达到（%）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    inputMode="decimal"
+                    value={alertDraft.lossPct}
+                    onChange={(event) =>
+                      setAlertDraft((prev) => ({ ...prev, lossPct: event.target.value }))
+                    }
+                    placeholder="如 3 表示 -3%"
+                  />
+                </label>
+              </div>
+              <div className="alert-permission-row">
+                <span className="alert-permission-label">后台推送</span>
+                <span className={`alert-permission-badge ${pushState}`}>
+                  {pushState === 'subscribed'
+                    ? '已开启（关闭浏览器也能提醒）'
+                    : pushState === 'granted'
+                      ? '已授权，待订阅'
+                      : pushState === 'denied'
+                        ? '已被浏览器拒绝'
+                        : pushState === 'unsupported'
+                          ? '当前浏览器不支持'
+                          : '未开启（仅页内提醒）'}
+                </span>
+                {pushState === 'denied' ? (
+                  <span className="alert-permission-hint">
+                    请在浏览器站点设置中允许通知后重试
+                  </span>
+                ) : pushState === 'unsupported' ? (
+                  <span className="alert-permission-hint">需 HTTPS；手机端可「添加到主屏幕」后开启</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="button-secondary"
+                    disabled={pushBusy}
+                    onClick={handleTogglePush}
+                  >
+                    {pushBusy
+                      ? '处理中…'
+                      : pushState === 'subscribed'
+                        ? '关闭后台推送'
+                        : '开启后台推送'}
+                  </button>
+                )}
+              </div>
+              {pushMessage && <p className="helper-text">{pushMessage}</p>}
+              {alertError && <p className="helper-text error">{alertError}</p>}
+              <div className="action-row alert-dialog-actions">
+                <button type="button" onClick={handleSaveAlert}>
+                  保存
+                </button>
+                <button
+                  type="button"
+                  className="button-secondary"
+                  onClick={handleClearAlert}
+                >
+                  清除该项提醒
+                </button>
+                <button type="button" className="button-secondary" onClick={closeAlertEditor}>
+                  取消
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {creatingGroup && (
           <div className="watch-group-edit-controls">
             <label className="inline-search">
@@ -3919,7 +4478,7 @@ function App() {
                   <tr key={code}>
                     <td>{code}</td>
                     <td>{item?.name ?? stockNameOverrides[code] ?? '—'}</td>
-                    <td>{item?.price != null ? item.price.toFixed(2) : '—'}</td>
+                    <td>{item?.price != null ? item.price.toFixed(4) : '—'}</td>
                     <td style={{ color: netColor(item?.changePct ?? null) }}>
                       {item?.changePct != null
                         ? `${item.changePct > 0 ? '+' : ''}${item.changePct.toFixed(2)}%`
@@ -3947,6 +4506,18 @@ function App() {
                     </td>
                     <td>
                       <div className="stock-move-controls">
+                        <button
+                          type="button"
+                          className={`button-secondary${hasAnyAlert(watchAlerts[code]) ? ' alert-configured' : ''}`}
+                          onClick={() => openAlertEditor(code)}
+                          title={
+                            hasAnyAlert(watchAlerts[code])
+                              ? '已设置提醒，点击修改'
+                              : '设置价格/涨跌幅提醒'
+                          }
+                        >
+                          提醒{hasAnyAlert(watchAlerts[code]) ? ' ●' : ''}
+                        </button>
                         <select
                           aria-label={`移动 ${item?.name ?? code} 到标签`}
                           value={moveTargets[code] ?? ''}
@@ -4509,6 +5080,19 @@ function App() {
                   <strong>PE / PB 历史走势</strong>
                   <span>季度采样，虚线为历史最低 / 最高</span>
                 </div>
+                <p className="diag-copy">
+                  <strong>PB 怎么看：</strong>
+                  PB（市净率）= 股价 ÷ 每股净资产，越低越接近按账面净资产价买入。页面中的「距 PB 底」指当前 PB
+                  相对所属细分行业历史最低正 PB 的抬升幅度，越接近 0 越贴近行业底部（越便宜）。下方走势的
+                  <strong>历史分位</strong>表示当前 PB 在自身历史中的位置：分位低（≤30%）偏便宜、高（≥70%）偏贵；
+                  公司净资产为负或长期亏损时，PB 参考意义有限。
+                </p>
+                {stockValuation && (
+                  <ValuationZoneBanner
+                    percentile={stockValuation.pbPercentile}
+                    subject="该股"
+                  />
+                )}
                 {stockValuationLoading ? (
                   <p className="helper-text">估值历史加载中…</p>
                 ) : stockValuationError ? (
@@ -5362,6 +5946,10 @@ function App() {
                   </strong>
                 </article>
               </div>
+              <ValuationZoneBanner
+                percentile={selectedCycleRow.stats.percentile}
+                subject="该行业"
+              />
               <IndustryCycleChart
                 industry={selectedCycleRow.industry}
                 dates={industryCycle.dates}
@@ -5437,6 +6025,64 @@ function App() {
             </div>
           )}
         </>
+      )}
+    </section>
+  )
+
+  const valuationSection = (
+    <section className="panel">
+      {marketValuation === null ? (
+        <div
+          className="cycle-load-status"
+          role={marketValuationError ? 'alert' : 'status'}
+        >
+          <div className="section-title">
+            <h2>市场估值</h2>
+            <p>
+              以沪深全 A 个股按月聚合出市场 PB 曲线。一句话读懂：市场 PB 越低代表整体相对账面净资产越
+              「便宜」，越高越「贵」；重点看历史分位，分位低适合逢低多投，分位高则应控制仓位、别追高。
+              可拖动下方滑块或使用快捷区间查看任意时段。
+            </p>
+          </div>
+          <p className={marketValuationError ? 'helper-text error' : 'helper-text'}>
+            {marketValuationError
+              ? marketValuationError
+              : marketValuationLoading
+                ? marketValuationProgress && marketValuationProgress.total > 0
+                  ? `正在从数据源生成市场 PB 历史序列（${marketValuationProgress.done}/${marketValuationProgress.total} 个月）…`
+                  : '正在从服务端获取市场 PB 历史序列，首次生成需拉取历史月度数据，请稍候…'
+                : '准备加载市场 PB 历史序列…'}
+          </p>
+          {!marketValuationError && (
+            <div className="mv-progress" aria-hidden="true">
+              <div
+                className="mv-progress-bar"
+                style={{
+                  width:
+                    marketValuationProgress && marketValuationProgress.total > 0
+                      ? `${Math.round(
+                          (marketValuationProgress.done / marketValuationProgress.total) * 100,
+                        )}%`
+                      : '12%',
+                }}
+              />
+            </div>
+          )}
+          {marketValuationError && (
+            <button
+              type="button"
+              className="button-secondary"
+              onClick={() => {
+                marketValuationRetryRef.current = true
+                setMarketValuationFetchAttempt((attempt) => attempt + 1)
+              }}
+            >
+              重试加载
+            </button>
+          )}
+        </div>
+      ) : (
+        <MarketValuationSection data={marketValuation} />
       )}
     </section>
   )
@@ -5542,6 +6188,7 @@ function App() {
         {activeView === 'portfolioSummary' && portfolioSummarySection}
         {activeView === 'industries' && industriesSection}
         {activeView === 'cycle' && cycleSection}
+        {activeView === 'valuation' && valuationSection}
         {activeView === 'bullbear' && <BullBearSection />}
         {activeView === 'archives' && archivesSection}
         {activeView === 'ai' && aiSection}
@@ -5551,6 +6198,25 @@ function App() {
           行情与财务数据来自东方财富与腾讯公开接口。仅作研究与工具演示，不构成投资建议。
         </footer>
       </main>
+
+      {alertToasts.length > 0 && (
+        <div className="alert-toast-stack" aria-live="polite">
+          {alertToasts.map((toast) => (
+            <div key={toast.id} className="alert-toast" role="alert">
+              <strong>{toast.title}</strong>
+              <p>{toast.body}</p>
+              <button
+                type="button"
+                className="alert-toast-close"
+                onClick={() => dismissAlertToast(toast.id)}
+                aria-label="关闭提醒"
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
