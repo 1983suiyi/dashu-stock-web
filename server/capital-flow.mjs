@@ -649,6 +649,166 @@ export const filterStockSuggestions = (data) =>
     .slice(0, 10)
 
 /**
+ * 新浪个股资金流兜底源。
+ *
+ * 背景：东方财富 push2 接口按出口 IP 反爬，云主机（如阿里云）出口常被拒（502/空响应），
+ * 导致整表资金流为空。新浪「历史成交分布」接口在云主机出口可达，且字段可完整映射到
+ * 现有 UI：r0/r1/r2/r3 为超大/大/中/小单流入额，r0_net…r3_net 为对应净额，
+ * 主力 = 超大单净额 + 大单净额，成交额 = 四类流入额之和。
+ * 仅覆盖 6 位股票/ETF 代码；指数与板块代码新浪不提供。
+ */
+const SINA_FLOW_URL =
+  'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_lscjfb'
+/** 新浪兜底逐只请求的并发上限，控制对上游的压力 */
+const SINA_FLOW_CONCURRENCY = Number(process.env.SINA_FLOW_CONCURRENCY || 6)
+/** 单次最多兜底的标的数；批量过大（如收盘全量抓取）时跳过，避免打爆上游 */
+const SINA_FLOW_MAX_CODES = Number(process.env.SINA_FLOW_MAX_CODES || 60)
+
+const toNum = (value) =>
+  value === undefined || value === null || value === '-' || value === ''
+    ? null
+    : Number.isFinite(Number(value))
+      ? Number(value)
+      : null
+
+const round2 = (value) => Math.round(value * 100) / 100
+
+const emptyStockItem = (code) => ({
+  code,
+  name: null,
+  price: null,
+  changePct: null,
+  mainNet: null,
+  mainPct: null,
+  superLargeNet: null,
+  largeNet: null,
+  mediumNet: null,
+  smallNet: null,
+})
+
+/**
+ * 资金流结果是否「整表无数据」：所有标的的资金流与价格都缺失。
+ * 用于判断是否需要启用新浪兜底，口径与前端 hasStockFlowData 保持一致。
+ */
+const isEmptyStockResult = (value) =>
+  !(value?.stocks ?? []).some((item) => item.mainNet !== null || item.price !== null)
+
+/** 6 位代码 → 新浪符号：沪市（5/6/9）sh，北交所（4/8）bj，其余深市 sz。 */
+const codeToSinaSymbol = (code) => {
+  const c = String(code).replace(/\D/g, '').slice(0, 6)
+  if (/^[569]/.test(c)) return `sh${c}`
+  if (/^[48]/.test(c)) return `bj${c}`
+  return `sz${c}`
+}
+
+/**
+ * 新浪资金流单行 → UI 资金流项（不含名称/价格，由腾讯补齐）。纯函数，便于测试。
+ * @param {string} code
+ * @param {Record<string, string> | null | undefined} row
+ * @returns {object | null}
+ */
+export const mapSinaFlowRow = (code, row) => {
+  if (!row) return null
+  const r0 = toNum(row.r0)
+  const r1 = toNum(row.r1)
+  const r2 = toNum(row.r2)
+  const r3 = toNum(row.r3)
+  const r0net = toNum(row.r0_net)
+  const r1net = toNum(row.r1_net)
+  const r2net = toNum(row.r2_net)
+  const r3net = toNum(row.r3_net)
+  // 成交额 = 四类买入额之和（与新浪 ratioamount 的分母一致）
+  const gross = (r0 ?? 0) + (r1 ?? 0) + (r2 ?? 0) + (r3 ?? 0)
+  const mainNet = r0net === null && r1net === null ? null : (r0net ?? 0) + (r1net ?? 0)
+  const changeRatio = toNum(row.changeratio)
+  return {
+    code,
+    name: null,
+    price: toNum(row.trade),
+    changePct: changeRatio === null ? null : round2(changeRatio * 100),
+    mainNet,
+    mainPct: mainNet !== null && gross > 0 ? round2((mainNet / gross) * 100) : null,
+    superLargeNet: r0net,
+    largeNet: r1net,
+    mediumNet: r2net,
+    smallNet: r3net,
+  }
+}
+
+/** 拉取单只标的最近一个交易日的新浪资金流，失败返回 null。 */
+const fetchSinaStockFlow = async (code, { retries = 2, timeoutMs } = {}) => {
+  const url = `${SINA_FLOW_URL}?page=1&num=1&sort=opendate&asc=0&daima=${codeToSinaSymbol(code)}`
+  const json = await fetchJson(url, retries, timeoutMs)
+  const row = Array.isArray(json) ? json[0] : null
+  return mapSinaFlowRow(code, row)
+}
+
+/** 腾讯行情快照（GBK 编码），用于补齐名称、最新价与涨跌幅。 */
+const fetchTencentSnapshot = async (codes, { timeoutMs } = {}) => {
+  const map = new Map()
+  const symbols = codes.map(codeToTencentSymbol)
+  for (let index = 0; index < symbols.length; index += 60) {
+    const chunk = symbols.slice(index, index + 60)
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), timeoutMs ?? UPSTREAM_TIMEOUT_MS)
+      const res = await fetch(`https://qt.gtimg.cn/q=${chunk.join(',')}`, {
+        headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://gu.qq.com/' },
+        signal: controller.signal,
+      })
+      clearTimeout(timer)
+      if (!res.ok) continue
+      const buffer = Buffer.from(await res.arrayBuffer())
+      let text
+      try {
+        // 腾讯行情为 GBK 编码，需按 GBK 解码，否则中文名称会乱码
+        text = new TextDecoder('gbk').decode(buffer)
+      } catch {
+        text = buffer.toString('utf-8')
+      }
+      for (const line of text.split(';')) {
+        const matched = /^v_(?:sh|sz|bj)(\d+)="(.*)"$/.exec(line.trim())
+        if (!matched) continue
+        const parts = matched[2].split('~')
+        map.set(matched[1], {
+          name: parts[1] || null,
+          price: toNum(parts[3]),
+          changePct: toNum(parts[32]),
+        })
+      }
+    } catch {
+      // 名称/价格缺失时前端显示「—」，不影响资金流兜底
+    }
+  }
+  return map
+}
+
+/** 新浪兜底：逐只拉资金流并用腾讯补名称/价格，仅覆盖 6 位股票/ETF。 */
+const fetchStocksFromSina = async (codes, { retries, timeoutMs } = {}) => {
+  const targets = codes.filter((code) => !SECTOR_CODE_RE.test(code))
+  const byCode = new Map()
+  if (targets.length > 0) {
+    const [quotes, rows] = await Promise.all([
+      fetchTencentSnapshot(targets, { timeoutMs }),
+      mapWithConcurrency(targets, SINA_FLOW_CONCURRENCY, (code) =>
+        fetchSinaStockFlow(code, { retries, timeoutMs }).catch(() => null),
+      ),
+    ])
+    targets.forEach((code, index) => {
+      const base = rows[index] ?? emptyStockItem(code)
+      const quote = quotes.get(code) ?? {}
+      byCode.set(code, {
+        ...base,
+        name: base.name ?? quote.name ?? null,
+        price: base.price ?? quote.price ?? null,
+        changePct: base.changePct ?? quote.changePct ?? null,
+      })
+    })
+  }
+  return { stocks: codes.map((code) => byCode.get(code) ?? emptyStockItem(code)) }
+}
+
+/**
  * 个股实时资金流：一次批量查询多只股票（东方财富 push2，与大盘资金流同源）。
  *
  * 返回每只的：
@@ -778,6 +938,7 @@ export const queryStockCapitalFlow = async (
     //   1) 逐个请求，找出单只就能查到的标的；
     //   2) 对单只查不到的标的（如某些 ETF 仅批量接口返回数据），
     //      尝试与已知成功的标的配对批量请求，仍失败才返回 null。
+    let value
     if (diff.length === 0 && uniq.length > 1) {
       const singleResults = await Promise.all(uniq.map(fetchSingle))
       const successCompanion = singleResults.find((s) => s.price !== null)?.code ?? null
@@ -813,13 +974,25 @@ export const queryStockCapitalFlow = async (
           }
         }
       }
-      const value = { stocks: singleResults }
-      if (stockCache.size > 200) stockCache.clear()
-      stockCache.set(secids, { at: Date.now(), value })
-      return value
+      value = { stocks: singleResults }
+    } else {
+      value = { stocks: parseDiff(diff) }
     }
 
-    const value = { stocks: parseDiff(diff) }
+    // 东财整表无数据（云主机出口被反爬拒、或全体失败）时，改用新浪兜底。
+    // 仅在结果全空且标的数可控时触发，避免与东财主路径争抢、也避免收盘全量抓取打爆上游。
+    if (isEmptyStockResult(value) && uniq.length <= SINA_FLOW_MAX_CODES) {
+      try {
+        const fallback = await fetchStocksFromSina(uniq, {
+          retries: Math.max(1, retries - 2),
+          timeoutMs,
+        })
+        if (!isEmptyStockResult(fallback)) value = fallback
+      } catch {
+        // 兜底源也失败时保持东财的空结果
+      }
+    }
+
     if (stockCache.size > 200) stockCache.clear()
     stockCache.set(secids, { at: Date.now(), value })
     return value

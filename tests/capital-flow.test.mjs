@@ -5,6 +5,7 @@ import {
   clvOf,
   filterStockSuggestions,
   isTargetCode,
+  mapSinaFlowRow,
   normalizeTargetCode,
   windowPressure,
 } from '../server/capital-flow.mjs'
@@ -93,4 +94,58 @@ test('target code accepts 6-digit stocks and BKxxxx sector codes only', () => {
   assert.equal(normalizeTargetCode(' BK1283 '), 'BK1283')
   assert.equal(normalizeTargetCode('bad'), '')
   assert.equal(normalizeTargetCode('BK12345'), '')
+})
+
+test('sina flow row maps four tiers, main net and main ratio', () => {
+  const item = mapSinaFlowRow('600036', {
+    r0: '1000',
+    r1: '300',
+    r2: '200',
+    r3: '500',
+    r0_net: '120',
+    r1_net: '80',
+    r2_net: '-30',
+    r3_net: '-170',
+    trade: '10.50',
+    changeratio: '0.0215',
+  })
+
+  assert.deepEqual(item, {
+    code: '600036',
+    name: null,
+    price: 10.5,
+    changePct: 2.15,
+    // 主力 = 超大单净额 + 大单净额 = 120 + 80
+    mainNet: 200,
+    // 成交额 = 1000 + 300 + 200 + 500 = 2000，主力净占比 = 200 / 2000 = 10%
+    mainPct: 10,
+    superLargeNet: 120,
+    largeNet: 80,
+    mediumNet: -30,
+    smallNet: -170,
+  })
+})
+
+test('sina flow row keeps unknowns null and tolerates missing fields', () => {
+  assert.equal(mapSinaFlowRow('600036', null), null)
+  assert.equal(mapSinaFlowRow('600036', undefined), null)
+
+  const item = mapSinaFlowRow('159915', {
+    r0: '-',
+    r1: '-',
+    r2: '-',
+    r3: '-',
+    r0_net: '-',
+    r1_net: '-',
+    r2_net: '-',
+    r3_net: '-',
+    trade: '-',
+    changeratio: '-',
+  })
+
+  assert.equal(item.mainNet, null)
+  assert.equal(item.mainPct, null)
+  assert.equal(item.price, null)
+  assert.equal(item.changePct, null)
+  assert.equal(item.superLargeNet, null)
 })
