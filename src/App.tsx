@@ -965,6 +965,10 @@ type StockCapitalFlowItem = {
 
 type StockCapitalFlowPayload = {
   stocks: StockCapitalFlowItem[]
+  /** 资金流为上一交易日（T-1）数据时为 true（服务端新浪兜底），供前端提示 */
+  flowStale?: boolean
+  /** T-1 资金流对应的交易日，如 '2026-12-29' */
+  flowDate?: string | null
 }
 
 /** 价格/涨跌幅提醒：每个标的可同时设置多个条件，null 表示不启用 */
@@ -4453,6 +4457,14 @@ function App() {
           可输入 6 位股票/ETF 代码、板块代码（如 BK0475）或名称；名称匹配多个标的时请选择正确项。「未分组」不限数量，其他标签每组最多{' '}
           {MAX_GROUP_STOCKS} 个标的；分组与自选列表保存在本地浏览器。
         </p>
+
+        {stockFlow?.flowStale && (
+          <p className="helper-text error">
+            资金流指标（主力/超大单/大单/中单/小单净额与主力净占比）为上一交易日
+            {stockFlow.flowDate ? `（${stockFlow.flowDate}）` : ''}
+            数据（东财实时接口不可用时回退）；最新价与涨跌幅为实时。
+          </p>
+        )}
 
         <div className="table-wrap">
           <table className="stock-capital-flow-table">

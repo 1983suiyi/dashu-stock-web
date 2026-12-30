@@ -735,12 +735,15 @@ export const mapSinaFlowRow = (code, row) => {
   }
 }
 
-/** 拉取单只标的最近一个交易日的新浪资金流，失败返回 null。 */
+/**
+ * 拉取单只标的最近一个交易日的新浪资金流。
+ * 返回 { item, date }，date 为该行交易日（新浪为上一交易日 T-1）；失败返回 { item: null, date: null }。
+ */
 const fetchSinaStockFlow = async (code, { retries = 2, timeoutMs } = {}) => {
   const url = `${SINA_FLOW_URL}?page=1&num=1&sort=opendate&asc=0&daima=${codeToSinaSymbol(code)}`
   const json = await fetchJson(url, retries, timeoutMs)
   const row = Array.isArray(json) ? json[0] : null
-  return mapSinaFlowRow(code, row)
+  return { item: mapSinaFlowRow(code, row), date: row?.opendate ?? null }
 }
 
 /** 腾讯行情快照（GBK 编码），用于补齐名称、最新价与涨跌幅。 */
@@ -783,39 +786,55 @@ const fetchTencentSnapshot = async (codes, { timeoutMs } = {}) => {
   return map
 }
 
-/** 新浪兜底：逐只拉资金流并用腾讯补名称/价格，仅覆盖 6 位股票/ETF。 */
+/**
+ * 新浪兜底：逐只拉资金流并用腾讯补名称/价格，仅覆盖 6 位股票/ETF。
+ * 新浪资金流为上一交易日（T-1）收盘统计，故：
+ * - 资金流（主力/四档净额、主力占比）用新浪的 T-1 值；
+ * - 最新价/涨跌幅改用腾讯实时行情（服务器可达），避免整行数据滞后一天；
+ * - 返回顶层带 flowStale/flowDate，供前端提示「资金流为上一交易日」。
+ */
 const fetchStocksFromSina = async (codes, { retries, timeoutMs } = {}) => {
   const targets = codes.filter((code) => !SECTOR_CODE_RE.test(code))
   const byCode = new Map()
+  let flowDate = null
   if (targets.length > 0) {
-    const [quotes, rows] = await Promise.all([
+    const [quotes, results] = await Promise.all([
       fetchTencentSnapshot(targets, { timeoutMs }),
       mapWithConcurrency(targets, SINA_FLOW_CONCURRENCY, (code) =>
         fetchSinaStockFlow(code, { retries, timeoutMs }).catch(() => null),
       ),
     ])
     targets.forEach((code, index) => {
-      const base = rows[index] ?? emptyStockItem(code)
+      const result = results[index]
+      const base = result?.item ?? emptyStockItem(code)
+      if (!flowDate && result?.date) flowDate = result.date
       const quote = quotes.get(code) ?? {}
       byCode.set(code, {
         ...base,
         name: base.name ?? quote.name ?? null,
-        price: base.price ?? quote.price ?? null,
-        changePct: base.changePct ?? quote.changePct ?? null,
+        // 价格/涨跌幅优先用腾讯实时行情，覆盖新浪的 T-1 收盘值
+        price: quote.price ?? base.price ?? null,
+        changePct: quote.changePct ?? base.changePct ?? null,
       })
     })
   }
-  return { stocks: codes.map((code) => byCode.get(code) ?? emptyStockItem(code)) }
+  return {
+    stocks: codes.map((code) => byCode.get(code) ?? emptyStockItem(code)),
+    flowStale: true,
+    flowDate,
+  }
 }
 
 /**
- * 个股实时资金流：一次批量查询多只股票（东方财富 push2，与大盘资金流同源）。
+ * 个股资金流：一次批量查询多只股票（东方财富 push2，与大盘资金流同源）。
  *
  * 返回每只的：
  * - 主力/超大单/大单/中单/小单净额（元）
  * - 主力净占比（%），以及最新价、涨跌幅
  *
- * 接口异常或收盘后返回空数据时，对应字段返回 null（前端显示「—」）。
+ * 东方财富整表无数据（如云主机出口被反爬拒）时改用新浪兜底：资金流为上一交易日（T-1）
+ * 数据，并在返回顶层标记 flowStale/flowDate；最新价/涨跌幅由腾讯实时行情补齐。
+ * 接口异常或确实无数据时，对应字段返回 null（前端显示「—」）。
  * 结果按查询的股票组合缓存 30 秒。
  */
 export const queryStockCapitalFlow = async (
